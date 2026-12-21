@@ -1,0 +1,175 @@
+# Merges a pull request labeled "automerge" once every check on its newest
+# commit has finished green. Jayson asked for this on 21 December 2026 so
+# pull requests he wants shipped do not wait on him.
+#
+# Rules, all of them needed before a merge:
+#   1. Open, not a draft, labeled automerge, branch in this repository.
+#   2. Targets main (or the repository's default branch).
+#   3. Does not change this file (a pull request cannot merge its own rules).
+#   4. No reviewer's latest review asks for changes, and no merge conflict.
+#   5. Every check run and commit status on the head commit has finished,
+#      and none failed. A commit with no checks at all waits 15 minutes in
+#      case they are still on their way, then counts as green.
+# It squash-merges with the head commit pinned, so a push that lands while
+# it decides is never merged unchecked.
+#
+# Merges made with GITHUB_TOKEN do not start other workflows on main. The
+# DISPATCH list below starts by hand the ones that would have run on that
+# push. Deploys that come from Cloudflare's Git integration are not affected.
+#
+# When it runs: adding the label (or pushing to a labeled pull request)
+# starts one run that waits for that commit's checks, looking every 30
+# seconds for up to 30 minutes, then merges or stops. A scheduled sweep
+# (every 15 minutes, free here because the repository is public) and the Run workflow button catch anything that
+# outlasted the wait.
+
+name: Automerge
+
+on:
+  pull_request_target:
+    types: [labeled, synchronize, ready_for_review, reopened]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: automerge-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: write  # start the Pages deploy and boot smoke after a merge
+jobs:
+  automerge:
+    if: github.event_name != 'pull_request_target' || contains(github.event.pull_request.labels.*.name, 'automerge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # No checkout: this job never runs the pull request's code.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DISPATCH: '[{"workflow": "deploy-pages.yml", "paths": "^(index\\.html$|static/)"}, {"workflow": "e2e.yml", "paths": "^(app/|requirements\\.txt$|Dockerfile$|docker-compose\\.e2e\\.yml$|scripts/e2e_)"}]'
+        with:
+          script: |
+            const { owner, repo } = context.repo
+            const LABEL = 'automerge'
+            const SELF = '.github/workflows/automerge.yml'
+            const QUIET_MS = 15 * 60e3
+            const dispatch = JSON.parse(process.env.DISPATCH || '[]')
+            const info = (await github.rest.repos.get({ owner, repo })).data
+            const bases = new Set(['main', info.default_branch])
+
+            async function say(number, sha, verdict, text) {
+              const tag = `<!-- automerge-label:${sha}:${verdict} -->`
+              const old = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 })
+              if (old.some(c => c.body?.includes(tag))) return
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body: `${text}\n${tag}` })
+            }
+
+            // One look at one pull request. Returns its row; verdict 'waiting'
+            // means look again later.
+            async function look(number, wantSha) {
+              const pr = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data
+              const sha = pr.head.sha
+              const row = { pr: `#${pr.number}`, verdict: '', why: '' }
+              if (wantSha && sha !== wantSha) { row.verdict = 'superseded'; row.why = 'a newer commit has its own run'; return row }
+              if (!pr.labels.some(l => l.name === LABEL)) { row.verdict = 'unlabeled'; return row }
+              const hold = async (why) => {
+                row.verdict = 'held'; row.why = why
+                await say(pr.number, sha, 'held', `Not auto-merged: ${why}`)
+              }
+              if (pr.state !== 'open') { row.verdict = 'gone'; return row }
+              if (pr.draft) { row.verdict = 'draft'; row.why = 'marking it ready starts a new run'; return row }
+              if (pr.head.repo?.full_name !== `${owner}/${repo}`) { await hold('its branch is not in this repository.'); return row }
+              if (!bases.has(pr.base.ref)) { await hold(`it targets ${pr.base.ref}, not main.`); return row }
+
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 })
+              if (files.some(f => f.filename === SELF || f.previous_filename === SELF)) {
+                await hold('it changes the automerge workflow itself, so a person merges it.'); return row
+              }
+
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: pr.number, per_page: 100 })
+              const last = new Map()
+              for (const r of reviews) if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) last.set(r.user?.login, r.state)
+              if ([...last.values()].includes('CHANGES_REQUESTED')) { await hold('a reviewer asked for changes.'); return row }
+              if (pr.mergeable === false) { await hold('it has a merge conflict with its base branch.'); return row }
+
+              const waiting = [], failed = []
+              const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 })
+              const latest = new Map()
+              for (const r of runs) {
+                if (r.name.startsWith('automerge')) continue
+                const k = `${r.app?.slug}:${r.name}`
+                const prev = latest.get(k)
+                if (!prev || new Date(r.started_at) > new Date(prev.started_at)) latest.set(k, r)
+              }
+              let green = 0
+              for (const r of latest.values()) {
+                if (r.status !== 'completed') waiting.push(`${r.name} is still running`)
+                else if (r.conclusion === 'success') green++
+                else if (!['skipped', 'neutral'].includes(r.conclusion)) failed.push(`${r.name} ended ${r.conclusion}`)
+              }
+              const st = (await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha, per_page: 100 })).data
+              for (const s of st.statuses) {
+                if (s.state === 'pending') waiting.push(`${s.context} is still running`)
+                else if (s.state === 'success') green++
+                else failed.push(`${s.context} ended ${s.state}`)
+              }
+
+              if (failed.length) { await hold(`a check failed: ${failed.join('; ')}.`); return row }
+              if (waiting.length) { row.verdict = 'waiting'; row.why = waiting.join('; '); return row }
+              if (latest.size + st.statuses.length === 0) {
+                const c = (await github.rest.repos.getCommit({ owner, repo, ref: sha })).data
+                const age = Date.now() - new Date(c.commit.committer?.date || 0).getTime()
+                if (age < QUIET_MS) { row.verdict = 'waiting'; row.why = 'no checks have reported yet'; return row }
+              }
+
+              try {
+                await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, sha, merge_method: 'squash',
+                  commit_title: `${pr.title} (#${pr.number})` })
+              } catch (e) {
+                const why = e.message || String(e)
+                row.verdict = 'not merged'; row.why = why
+                await say(pr.number, sha, 'refused', `Checks passed, but GitHub refused the merge: ${why}`)
+                return row
+              }
+              row.verdict = 'merged'; row.why = `${green} checks green`
+
+              const started = []
+              for (const d of dispatch) {
+                if (!files.some(f => new RegExp(d.paths).test(f.filename))) continue
+                try {
+                  await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: d.workflow, ref: pr.base.ref })
+                  started.push(d.workflow)
+                } catch (e) { started.push(`${d.workflow} (could not start: ${e.message})`) }
+              }
+              const extra = started.length ? ` Started on ${pr.base.ref}: ${started.join(', ')}.` : ''
+              await say(pr.number, sha, 'merged', `Auto-merged: ${green} checks green.${extra}`)
+              return row
+            }
+
+            const rows = []
+            if (context.eventName === 'pull_request_target') {
+              const number = context.payload.pull_request.number
+              const sha = context.payload.pull_request.head.sha
+              const deadline = Date.now() + 30 * 60e3
+              let row = await look(number, sha)
+              while (row.verdict === 'waiting' && Date.now() < deadline) {
+                core.info(`waiting: ${row.why}`)
+                await new Promise(r => setTimeout(r, 30e3))
+                row = await look(number, sha)
+              }
+              rows.push(row)
+            } else {
+              const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 })
+              for (const p of open.filter(p => p.labels.some(l => l.name === LABEL))) rows.push(await look(p.number))
+            }
+
+            core.info(JSON.stringify(rows, null, 2))
+            await core.summary.addHeading('Automerge', 3)
+              .addTable([[{ data: 'Pull request', header: true }, { data: 'Result', header: true }, { data: 'Why', header: true }],
+                         ...rows.map(r => [r.pr, r.verdict, r.why])])
+              .write()
