@@ -26,7 +26,7 @@ Quickly exposes a **remote MCP server** over **Streamable HTTP** so AI clients (
 
 2. **JWT Bearer** — Same access token as the REST API (`Authorization: Bearer …`). Tokens expire (see API docs); API keys are usually simpler for long-lived MCP setups.
 
-MCP requests are checked before the MCP session runs. Tool calls that proxy to `/api/leads` and `/api/campaigns/...` reuse the credentials from the **incoming MCP HTTP request**, so each user/session only accesses their own data.
+MCP requests are checked before the MCP session runs. Tool calls that proxy to the REST API (`/api/leads`, `/api/campaigns`, `/api/analytics`, `/api/inboxes`, `/api/unibox`) reuse the credentials from the **incoming MCP HTTP request**, so each user/session only accesses their own data.
 
 ---
 
@@ -39,8 +39,24 @@ MCP requests are checked before the MCP session runs. Tool calls that proxy to `
 | `update_lead` | `PATCH /api/leads/{id}` (`name`, `enrollment_status`, `custom_data`) |
 | `delete_lead` | `DELETE /api/leads/{id}` |
 | `add_campaign_leads` | `POST /api/campaigns/{campaign_id}/leads` (bulk add / enroll) |
+| `list_campaigns` | `GET /api/campaigns`, trimmed to each campaign's `id`, `name`, `paused`, `lead_count`, `sent_count`, `reply_count` |
+| `get_campaign` | `GET /api/campaigns/{id}`: one campaign with settings and full stats |
+| `set_campaign_paused` | `PATCH /api/campaigns/{id}` with only `{"paused": true\|false}`, then `GET` to return the paused status read back |
+| `get_campaign_queue_summary` | `GET /api/campaigns/{id}/queue/summary`: queue totals, first/last date, slots per day and per inbox |
+| `list_campaign_leads` | `GET /api/campaigns/{id}/leads` (or `/leads/page` when `page`/`page_size` is given); optional `status` keeps only enrollments with that status |
+| `get_analytics_summary` | `GET /api/analytics/summary` and `GET /api/analytics/campaigns` together for `start_date`..`end_date` (`YYYY-MM-DD`, default the last 30 days, UTC) |
+| `list_inboxes` | `GET /api/inboxes`, trimmed to `id`, `email`, `health`, `paused`, `max_emails_per_day`, `effective_max_per_day`, ramp-up (warm-up) fields and `sent_today` |
+| `list_reply_threads` | `GET /api/unibox` (`leads_only` default true, `page` default 1, `page_size` default 25) |
+| `get_unread_reply_count` | `GET /api/unibox/notifications`: threads with an unread lead reply |
+| `get_reply_thread` | `GET /api/unibox/threads/{thread_id}` (optional `inbox_id`); read only, does not mark the thread read |
 
 Standalone lead creation is not exposed as a separate MCP tool; use `add_campaign_leads` (same rules as the REST API).
+
+### Which tools change data
+
+Only these tools change data: `set_campaign_paused`, `update_lead`, `delete_lead` and `add_campaign_leads`. Every other tool is read only.
+
+No MCP tool sends email, edits sequences or variants (email copy), deletes campaigns or inboxes, changes inbox settings, or edits app settings.
 
 ---
 
