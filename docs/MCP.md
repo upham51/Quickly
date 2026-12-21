@@ -49,14 +49,29 @@ MCP requests are checked before the MCP session runs. Tool calls that proxy to t
 | `list_reply_threads` | `GET /api/unibox` (`leads_only` default true, `page` default 1, `page_size` default 25) |
 | `get_unread_reply_count` | `GET /api/unibox/notifications`: threads with an unread lead reply |
 | `get_reply_thread` | `GET /api/unibox/threads/{thread_id}` (optional `inbox_id`); read only, does not mark the thread read |
+| `create_campaign` | `POST /api/campaigns` with `paused: true` always (no way to create it unpaused), then `GET` to return it. Takes `name`, `inbox_ids` and optional `sending_days`, `sending_hours_start`/`end`, `timezone`, `send_all_as_text`, `track_opens`, `track_clicks`, `stop_on_reply`, `add_unsubscribe_header`, `add_one_click_unsubscribe` |
+| `get_campaign_sequence` | `GET /api/campaigns/{id}/sequences`, as `step`, `subject`, `reply_in_same_thread`, `body` (raw, placeholders unrendered), `delay_days`, plus `is_html`, `preview_text`, `sequence_type`, `variant_count` |
+| `set_campaign_sequence` | Replaces all steps with `steps: [{subject, body, delay_days, is_html?}]`. Updates existing steps in place (`PATCH`), adds extra ones (`POST`), removes leftovers from the end (`DELETE .../sequences/{seq_id}`), then returns the steps read back. Refuses if the campaign has sent any email unless `allow_after_sending=true`, and refuses if a current step has A/B variants or is personalized |
+| `update_campaign_settings` | `PATCH /api/campaigns/{id}` with only the given `inbox_ids`, `sending_days`, `sending_hours_start`, `sending_hours_end`, then `GET`. Cannot pause or resume |
 
 Standalone lead creation is not exposed as a separate MCP tool; use `add_campaign_leads` (same rules as the REST API).
 
 ### Which tools change data
 
-Only these tools change data: `set_campaign_paused`, `update_lead`, `delete_lead` and `add_campaign_leads`. Every other tool is read only.
+These tools change data: `set_campaign_paused`, `create_campaign`, `set_campaign_sequence`, `update_campaign_settings`, `update_lead`, `delete_lead` and `add_campaign_leads`. Every other tool is read only.
 
-No MCP tool sends email, edits sequences or variants (email copy), deletes campaigns or inboxes, changes inbox settings, or edits app settings.
+No MCP tool sends email, edits A/B variants, deletes campaigns or inboxes, changes inbox settings, or edits app settings. `set_campaign_sequence` can remove a campaign's own trailing steps when the new sequence is shorter. Campaigns created through MCP start paused; only `set_campaign_paused` starts sending.
+
+### Placeholders in step subjects and bodies
+
+| Placeholder | Filled with |
+|-------------|-------------|
+| `{{name}}`, `{{email}}` | The lead's name and email |
+| `{{key}}` | That key from the lead's `custom_data`, e.g. `{{company}}`, `{{first_name}}`. Letters, digits and underscores; case sensitive |
+| `{{random: a \| b \| c}}` | One option per email |
+| `{{unsubscribe_link}}` | The unsubscribe URL |
+
+A placeholder whose key the lead does not have is sent literally, braces included. Full rules: [API.md, template variables](API.md).
 
 ---
 

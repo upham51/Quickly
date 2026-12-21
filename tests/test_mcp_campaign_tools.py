@@ -37,10 +37,28 @@ def test_mcp_tool_list_contains_new_campaign_tools():
     assert EXISTING_TOOLS <= names
 
 
-def test_mcp_tool_list_has_no_send_delete_campaign_or_sequence_tools():
-    banned = ("send", "delete_campaign", "sequence")
+def test_mcp_tool_list_has_no_send_or_delete_campaign_tools():
+    banned = ("send", "delete_campaign")
     offenders = sorted(n for n in _tool_names() if any(b in n for b in banned))
     assert offenders == [], f"forbidden MCP tools exposed: {offenders}"
+
+
+# Sequence tools were banned in the first MCP release; the owner approved exactly these two
+# for campaign setup. Any other tool touching sequences must be approved and listed here.
+APPROVED_SEQUENCE_TOOLS = {"get_campaign_sequence", "set_campaign_sequence"}
+
+
+def test_mcp_sequence_tools_are_only_the_approved_ones():
+    assert {n for n in _tool_names() if "sequence" in n} == APPROVED_SEQUENCE_TOOLS
+
+
+def test_mcp_module_never_calls_send_or_variant_endpoints():
+    """No tool may reach an endpoint that sends email or edits A/B variants."""
+    import inspect
+
+    src = inspect.getsource(mcp_leads)
+    for fragment in ("/send", "send-test", "/variants", "mark-read", "/api/settings", "/pause", "/unpause"):
+        assert fragment not in src, f"mcp_leads.py references {fragment!r}"
 
 
 # --- HTTP-level behaviour ------------------------------------------------------------
