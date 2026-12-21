@@ -372,6 +372,20 @@ async def darkmode_init_js():
     )
 
 
+# The SPA shell must never be reused from the browser cache without checking
+# with the server: after a rebuild the hashed bundle it names is gone, and a
+# stale index.html then loads a missing script and renders a blank page.
+# "no-cache" still lets the browser revalidate with the ETag (a cheap 304).
+_SPA_INDEX_HEADERS = {"Cache-Control": "no-cache"}
+
+
+def _spa_index() -> FileResponse:
+    return FileResponse(
+        str(BASE_DIR / "frontend" / "dist" / "index.html"),
+        headers=_SPA_INDEX_HEADERS,
+    )
+
+
 @app.get("/", response_class=FileResponse)
 async def index(request: Request):
     # ── Custom tracking domain guard (same logic as the SPA catch-all) ────
@@ -389,7 +403,7 @@ async def index(request: Request):
             _res = await _db.execute(_select(Inbox).where(Inbox.tracking_domain == host))
             if _res.scalar_one_or_none() is not None:
                 return JSONResponse({"ts": None, "ref": 0}, status_code=200)
-    return FileResponse(str(BASE_DIR / "frontend" / "dist" / "index.html"))
+    return _spa_index()
 
 
 import re as _re
@@ -445,7 +459,7 @@ async def spa(request: Request, full_path: str):
         or request.url.path.startswith("/c/")
     ):
         raise HTTPException(status_code=404)
-    return FileResponse(str(BASE_DIR / "frontend" / "dist" / "index.html"))
+    return _spa_index()
 
 
 def _register_mcp_http_routes() -> None:

@@ -35,3 +35,13 @@ def test_api_routes_still_work():
         datetime.fromisoformat(data["server_time"].rstrip("Z"))
     finally:
         app.dependency_overrides.pop(_real_auth, None)
+
+
+def test_spa_index_is_never_served_from_stale_cache():
+    # A cached index.html names a bundle that a rebuild deletes, which leaves
+    # a blank page, so the shell must always be revalidated with the server.
+    client = TestClient(app)
+    for path in ["/", "/campaigns"]:
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers.get("cache-control") == "no-cache"
