@@ -27,9 +27,11 @@ leads_mcp = FastMCP(
     instructions=(
         "Quickly API tools for leads, campaigns, inboxes and replies. Read campaigns and "
         "their stats, queue and enrolled leads; read analytics; read sending inboxes; read "
-        "Unibox reply threads and the unread reply count; pause or resume a campaign. These "
-        "tools cannot send email, edit sequences or email copy, delete campaigns or inboxes, "
-        "or change inbox or app settings. Authenticate MCP HTTP requests with X-API-Key "
+        "Unibox reply threads and the unread reply count; pause or resume a campaign. Set up "
+        "campaigns: create one (always paused), read and replace its email steps, and change "
+        "its inboxes and sending schedule. These tools cannot send email, edit A/B variants, "
+        "delete campaigns or inboxes, or change inbox or app settings. Authenticate MCP HTTP "
+        "requests with X-API-Key "
         "(Settings → API Keys) or Authorization: Bearer (JWT)."
     ),
     # Default FastMCP host is 127.0.0.1, which enables MCP DNS-rebinding checks with
@@ -192,8 +194,8 @@ async def add_campaign_leads(
 
 
 # --- Campaigns, inboxes and replies -------------------------------------------------
-# Read-only except set_campaign_paused. No tool here sends email, edits sequences or
-# variants, deletes anything, changes inbox settings or edits app settings.
+# Read-only except set_campaign_paused. No tool here sends email, edits variants,
+# deletes anything, changes inbox settings or edits app settings.
 
 _CAMPAIGN_SUMMARY_FIELDS = ("id", "name", "paused")
 _CAMPAIGN_STAT_FIELDS = {"total_leads": "lead_count", "emails_sent": "sent_count", "replies": "reply_count"}
@@ -387,6 +389,238 @@ async def get_reply_thread(ctx: Context, thread_id: str, inbox_id: int | None = 
     url = f"{_api_base()}/api/unibox/threads/{quote(thread_id, safe='')}"
     async with httpx.AsyncClient(timeout=120.0) as client:
         r = await client.get(url, headers=headers, params=params)
+    return _json_response(r)
+
+
+# --- Campaign setup -----------------------------------------------------------------
+# Create a campaign (always paused), read and replace its steps, change its inboxes and
+# schedule. None of these send email: sending only ever happens from the scheduler for an
+# unpaused campaign, and no tool here unpauses one (that stays with set_campaign_paused).
+
+
+def _step_summary(s: dict[str, Any]) -> dict[str, Any]:
+    subject = s.get("subject")
+    return {
+        "step": s.get("position"),
+        "id": s.get("id"),
+        "subject": subject,
+        "reply_in_same_thread": not (subject or "").strip(),
+        "body": s.get("body"),
+        "delay_days": s.get("wait_days_after_previous"),
+        "is_html": s.get("is_html"),
+        "preview_text": s.get("preview_text"),
+        "sequence_type": s.get("sequence_type"),
+        "variant_count": len(s.get("variants") or []),
+    }
+
+
+@leads_mcp.tool()
+async def create_campaign(
+    ctx: Context,
+    name: str,
+    inbox_ids: list[int],
+    sending_days: list[int] | None = None,
+    sending_hours_start: str | None = None,
+    sending_hours_end: str | None = None,
+    timezone: str | None = None,
+    send_all_as_text: bool | None = None,
+    track_opens: bool | None = None,
+    track_clicks: bool | None = None,
+    stop_on_reply: bool | None = None,
+    add_unsubscribe_header: bool | None = None,
+    add_one_click_unsubscribe: bool | None = None,
+) -> str:
+    """Create a new campaign, always paused; returns it read back. Nothing sends until set_campaign_paused(paused=false).
+
+    ``sending_days`` uses Mon=0 .. Sun=6; hours are "HH:MM" in ``timezone`` (IANA name, e.g.
+    "America/New_York"). Omitted options keep Quickly's defaults (Mon-Fri, 09:00-17:00,
+    tracking off, stop on reply on, unsubscribe headers on). Add steps with set_campaign_sequence.
+    """
+    headers = _outbound_headers(ctx)
+    if not name.strip():
+        return json.dumps({"error": "name must not be empty"})
+    if not inbox_ids:
+        return json.dumps({"error": "inbox_ids must list at least one inbox id"})
+    body: dict[str, Any] = {"name": name.strip(), "inbox_ids": inbox_ids, "paused": True}
+    optional = {
+        "sending_days": sending_days,
+        "sending_hours_start": sending_hours_start,
+        "sending_hours_end": sending_hours_end,
+        "timezone": timezone,
+        "send_all_as_text": send_all_as_text,
+        "track_opens": track_opens,
+        "track_clicks": track_clicks,
+        "stop_on_reply": stop_on_reply,
+        "add_unsubscribe_header": add_unsubscribe_header,
+        "add_one_click_unsubscribe": add_one_click_unsubscribe,
+    }
+    body.update({k: v for k, v in optional.items() if v is not None})
+    url = f"{_api_base()}/api/campaigns"
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        r = await client.post(url, headers={**headers, "Content-Type": "application/json"}, json=body)
+        if r.is_error:
+            return _json_response(r)
+        cid = r.json().get("id")
+        r = await client.get(f"{url}/{cid}", headers=headers)
+    return _json_response(r)
+
+
+@leads_mcp.tool()
+async def get_campaign_sequence(ctx: Context, campaign_id: int) -> str:
+    """Read a campaign's email steps in order: subject (empty = reply in the same thread), body and delay in days.
+
+    Bodies are returned raw, with placeholders unrendered: {{name}}, {{email}} and
+    {{custom_data_key}} are filled per lead at send time.
+    """
+    headers = _outbound_headers(ctx)
+    url = f"{_api_base()}/api/campaigns/{campaign_id}/sequences"
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        r = await client.get(url, headers=headers)
+    if r.is_error:
+        return _json_response(r)
+    return json.dumps([_step_summary(s) for s in r.json()], indent=2, default=str)
+
+
+@leads_mcp.tool()
+async def set_campaign_sequence(
+    ctx: Context,
+    campaign_id: int,
+    steps: list[dict[str, Any]],
+    allow_after_sending: bool = False,
+) -> str:
+    """Replace all of a campaign's email steps. Refuses if the campaign has sent any email unless allow_after_sending=true.
+
+    Each step: {"subject": str, "body": str, "delay_days": int, "is_html": bool (optional)}.
+    Steps run in list order. An empty subject means reply in the same thread as the previous
+    step, so step 1 must have a subject. ``delay_days`` is days after the previous step (0 for
+    step 1 means as soon as the lead is scheduled). Plain text is used when ``is_html`` is false
+    or when the campaign has send_all_as_text on. Refuses if a current step has A/B variants or
+    is a personalized step; change those in the web app.
+
+    Placeholders use double curly braces. {{name}} and {{email}} come from the lead; {{key}}
+    is replaced with that key from the lead's custom_data, e.g. {{company}}, {{first_name}},
+    {{clinic_name}} (letters, digits and underscores, case sensitive).
+    {{random: option A | option B}} picks one option per email. {{unsubscribe_link}} inserts
+    the unsubscribe URL. A placeholder whose key the lead does not have is sent literally,
+    braces included, so check keys against the leads' custom_data first.
+    """
+    headers = _outbound_headers(ctx)
+    # Validate everything before any write.
+    if not steps:
+        return json.dumps({"error": "steps must contain at least one step"})
+    clean: list[dict[str, Any]] = []
+    for i, st in enumerate(steps, start=1):
+        if not isinstance(st, dict):
+            return json.dumps({"error": f"step {i} must be an object"})
+        subject = st.get("subject") or ""
+        body = st.get("body") or ""
+        delay = st.get("delay_days", 0)
+        if not isinstance(body, str) or not body.strip():
+            return json.dumps({"error": f"step {i} body must not be empty"})
+        if not isinstance(subject, str):
+            return json.dumps({"error": f"step {i} subject must be a string"})
+        if i == 1 and not subject.strip():
+            return json.dumps({"error": "step 1 needs a subject; only later steps can reply in the same thread"})
+        if isinstance(delay, bool) or not isinstance(delay, int) or delay < 0:
+            return json.dumps({"error": f"step {i} delay_days must be a whole number of days, 0 or more"})
+        row: dict[str, Any] = {"subject": subject, "body": body, "wait_days_after_previous": delay}
+        row["is_html"] = st.get("is_html") if isinstance(st.get("is_html"), bool) else None
+        clean.append(row)
+
+    base = f"{_api_base()}/api/campaigns/{campaign_id}"
+    jh = {**headers, "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        r = await client.get(base, headers=headers)
+        if r.is_error:
+            return _json_response(r)
+        sent = int(((r.json().get("stats") or {}).get("emails_sent")) or 0)
+        if sent > 0 and not allow_after_sending:
+            return json.dumps(
+                {
+                    "error": True,
+                    "refused": f"Campaign {campaign_id} has already sent {sent} email(s). "
+                    "Pass allow_after_sending=true to replace its steps anyway.",
+                    "emails_sent": sent,
+                },
+                indent=2,
+            )
+        r = await client.get(f"{base}/sequences", headers=headers)
+        if r.is_error:
+            return _json_response(r)
+        existing = sorted(r.json(), key=lambda s: s.get("position") or 0)
+        blocked = [
+            s.get("position")
+            for s in existing
+            if (s.get("variants") or []) or (s.get("sequence_type") or "standard") != "standard"
+        ]
+        if blocked:
+            return json.dumps(
+                {
+                    "error": True,
+                    "refused": "Steps "
+                    + ", ".join(str(p) for p in blocked)
+                    + " have A/B variants or are personalized steps; change those in the web app.",
+                },
+                indent=2,
+            )
+
+        # Update steps in place (keeps step ids, so sent-email history stays linked),
+        # add any extra steps, then remove leftover steps from the end.
+        for old, new in zip(existing, clean):
+            r = await client.patch(
+                f"{base}/sequences/{old['id']}",
+                headers=jh,
+                json={**new, "preview_text": None},
+            )
+            if r.is_error:
+                return _json_response(r)
+        for pos, new in enumerate(clean[len(existing):], start=len(existing) + 1):
+            r = await client.post(f"{base}/sequences", headers=jh, json={**new, "position": pos})
+            if r.is_error:
+                return _json_response(r)
+        for old in reversed(existing[len(clean):]):
+            r = await client.delete(f"{base}/sequences/{old['id']}", headers=headers)
+            if r.is_error:
+                return _json_response(r)
+
+        r = await client.get(f"{base}/sequences", headers=headers)
+    if r.is_error:
+        return _json_response(r)
+    return json.dumps([_step_summary(s) for s in r.json()], indent=2, default=str)
+
+
+@leads_mcp.tool()
+async def update_campaign_settings(
+    ctx: Context,
+    campaign_id: int,
+    inbox_ids: list[int] | None = None,
+    sending_days: list[int] | None = None,
+    sending_hours_start: str | None = None,
+    sending_hours_end: str | None = None,
+) -> str:
+    """Change a campaign's sending inboxes, sending days (Mon=0 .. Sun=6) or hours ("HH:MM"); does not pause or resume it."""
+    headers = _outbound_headers(ctx)
+    body: dict[str, Any] = {}
+    if inbox_ids is not None:
+        if not inbox_ids:
+            return json.dumps({"error": "inbox_ids must list at least one inbox id"})
+        body["inbox_ids"] = inbox_ids
+    if sending_days is not None:
+        body["sending_days"] = sending_days
+    if sending_hours_start is not None:
+        body["sending_hours_start"] = sending_hours_start
+    if sending_hours_end is not None:
+        body["sending_hours_end"] = sending_hours_end
+    if not body:
+        return json.dumps(
+            {"error": "Provide at least one of: inbox_ids, sending_days, sending_hours_start, sending_hours_end"}
+        )
+    url = f"{_api_base()}/api/campaigns/{campaign_id}"
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        r = await client.patch(url, headers={**headers, "Content-Type": "application/json"}, json=body)
+        if r.is_error:
+            return _json_response(r)
+        r = await client.get(url, headers=headers)
     return _json_response(r)
 
 
