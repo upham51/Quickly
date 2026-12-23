@@ -9,11 +9,16 @@ services:
   db:
     image: postgres:15-alpine
     restart: unless-stopped
+    # Published on loopback only: reach it from the host (psql -h 127.0.0.1
+    # -p 5433), never from the internet.
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # Read from POSTGRES_PASSWORD in .env (see .env.example). Postgres only
+      # applies it when the data volume is first created; changing it later
+      # also needs ALTER USER inside the database.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
       POSTGRES_DB: quickly
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -27,14 +32,15 @@ services:
     image: azowail/quickly:latest
     restart: unless-stopped
     ports:
-      - "8000:8000"   # direct access
-      - "5050:8000"   # host reverse proxy -> 127.0.0.1:5050
+      # Loopback only: the host reverse proxy (or an SSH tunnel) is the way in.
+      - "127.0.0.1:8000:8000"   # direct access from the host
+      - "127.0.0.1:5050:8000"   # host reverse proxy -> 127.0.0.1:5050
     depends_on:
       db:
         condition: service_healthy
     env_file: .env
     environment:
-      DATABASE_URL: "postgresql+asyncpg://postgres:postgres@db:5432/quickly"
+      DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}@db:5432/quickly"
       QUICKLY_LOCAL_DISK_BACKUPS: "1"
       # Host Caddy + :443 on-demand TLS to this app — keep CNAME custom-domain UI.
       QUICKLY_PREBUILT_IMAGE: "0"

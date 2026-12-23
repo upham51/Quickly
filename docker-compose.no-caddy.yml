@@ -10,7 +10,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # Read from POSTGRES_PASSWORD in .env (see .env.example). Postgres only
+      # applies it when the data volume is first created; changing it later
+      # also needs ALTER USER inside the database.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
       POSTGRES_DB: quickly
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -23,14 +26,16 @@ services:
   app:
     image: azowail/quickly:latest
     restart: unless-stopped
+    # Loopback only: put a reverse proxy on this host in front for HTTPS
+    # (it proxies to 127.0.0.1:8000), or use an SSH tunnel.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
     env_file: .env
     environment:
-      DATABASE_URL: "postgresql+asyncpg://postgres:postgres@db:5432/quickly"
+      DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}@db:5432/quickly"
       QUICKLY_LOCAL_DISK_BACKUPS: "1"
       QUICKLY_PREBUILT_IMAGE: "1"
     volumes:
