@@ -45,10 +45,10 @@ jobs:
           printf '<!doctype html><html><body><div id="root"></div></body></html>\n' > frontend/dist/index.html
           printf '\n' > frontend/dist/darkmode-init.js
 
-      # The deselected tests already failed on main when this workflow was added
-      # (four call authenticated routes without signing in; one expects inbox
-      # delete to refuse an inbox still linked to a campaign). Fix each one and
-      # drop it from this list.
+      # The deselected tests were failing when this workflow was added, for
+      # reasons outside the code that change touched: four call authenticated
+      # routes without signing in, and one expects inbox delete to refuse an
+      # inbox still linked to a campaign. Fix each one and drop it from this list.
       - name: Run tests
         run: >-
           pytest -q tests
