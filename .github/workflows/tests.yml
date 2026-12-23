@@ -1,0 +1,40 @@
+# Unit and integration tests (pytest) on every pull request.
+#
+# Runs the suite under tests/ against the in-memory SQLite fallback in
+# tests/conftest.py: no PostgreSQL, no network services, no secrets.
+# Only tests/ is collected, because app/routers/test_mode.py and
+# scripts/test_subscription.py match pytest's file pattern but are not tests.
+
+name: Tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest pytest-asyncio
+
+      - name: Run tests
+        run: pytest -q tests

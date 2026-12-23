@@ -14,6 +14,11 @@ ENROLLMENT_STATUSES = frozenset(
     {"active", "contacted", "completed", "bounced", "unsubscribed", "wrong_person", "needs_custom_email"}
 )
 
+# Enrollment outcomes that record a recipient opt-out or a hard bounce.  These
+# must never be flipped back by bulk edits, and a lead holding one in any
+# campaign must not be enrolled again elsewhere.
+OPT_OUT_ENROLLMENT_STATUSES = frozenset({"unsubscribed", "bounced"})
+
 # Reply / intent classification (per CampaignLead). Unsubscribe & wrong person live in enrollment.
 LEAD_INTERESTS = frozenset({"interested", "not_interested", "out_of_office", "auto_reply"})
 

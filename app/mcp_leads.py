@@ -416,6 +416,11 @@ def _step_summary(s: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Used when an agent creates a campaign without naming a timezone: the REST API
+# stores None, and the scheduler then reads the sending hours as UTC.
+DEFAULT_CAMPAIGN_TIMEZONE = "America/Los_Angeles"
+
+
 @leads_mcp.tool()
 async def create_campaign(
     ctx: Context,
@@ -435,8 +440,9 @@ async def create_campaign(
     """Create a new campaign, always paused; returns it read back. Nothing sends until set_campaign_paused(paused=false).
 
     ``sending_days`` uses Mon=0 .. Sun=6; hours are "HH:MM" in ``timezone`` (IANA name, e.g.
-    "America/New_York"). Omitted options keep Quickly's defaults (Mon-Fri, 09:00-17:00,
-    tracking off, stop on reply on, unsubscribe headers on). Add steps with set_campaign_sequence.
+    "America/New_York"; defaults to "America/Los_Angeles" when omitted, and an unknown name is
+    rejected). Omitted options keep Quickly's defaults (Mon-Fri, 09:00-17:00, tracking off,
+    stop on reply on, unsubscribe headers on). Add steps with set_campaign_sequence.
     """
     headers = _outbound_headers(ctx)
     if not name.strip():
@@ -448,7 +454,7 @@ async def create_campaign(
         "sending_days": sending_days,
         "sending_hours_start": sending_hours_start,
         "sending_hours_end": sending_hours_end,
-        "timezone": timezone,
+        "timezone": timezone or DEFAULT_CAMPAIGN_TIMEZONE,
         "send_all_as_text": send_all_as_text,
         "track_opens": track_opens,
         "track_clicks": track_clicks,
@@ -566,6 +572,14 @@ async def set_campaign_sequence(
                 indent=2,
             )
 
+        # Renumber current steps to 0..n-1 first so older 1-based or gapped
+        # campaigns line up with the queue (slot sequence_index N sends the step
+        # stored at position N).
+        r = await client.post(f"{base}/sequences/normalize", headers=headers)
+        if r.is_error:
+            return _json_response(r)
+        existing = sorted(r.json(), key=lambda s: (s.get("position") or 0, s.get("id") or 0))
+
         # Update steps in place (keeps step ids, so sent-email history stays linked),
         # add any extra steps, then remove leftover steps from the end.
         for old, new in zip(existing, clean):
@@ -578,7 +592,8 @@ async def set_campaign_sequence(
                 return _json_response(r)
         # 0-based, like the web app: a step stored at position N is sent for queue
         # slots with sequence_index N, so 1-based steps leave the first email unsent.
-        for pos, new in enumerate(clean[len(existing):], start=len(existing)):
+        next_pos = max((int(s.get("position") or 0) for s in existing), default=-1) + 1
+        for pos, new in enumerate(clean[len(existing):], start=next_pos):
             r = await client.post(f"{base}/sequences", headers=jh, json={**new, "position": pos})
             if r.is_error:
                 return _json_response(r)
@@ -587,7 +602,8 @@ async def set_campaign_sequence(
             if r.is_error:
                 return _json_response(r)
 
-        r = await client.get(f"{base}/sequences", headers=headers)
+        # Final renumber (no-op when already 0..n-1); returns the steps in order.
+        r = await client.post(f"{base}/sequences/normalize", headers=headers)
     if r.is_error:
         return _json_response(r)
     return json.dumps([_step_summary(s) for s in r.json()], indent=2, default=str)
@@ -601,8 +617,9 @@ async def update_campaign_settings(
     sending_days: list[int] | None = None,
     sending_hours_start: str | None = None,
     sending_hours_end: str | None = None,
+    timezone: str | None = None,
 ) -> str:
-    """Change a campaign's sending inboxes, sending days (Mon=0 .. Sun=6) or hours ("HH:MM"); does not pause or resume it."""
+    """Change a campaign's sending inboxes, sending days (Mon=0 .. Sun=6), hours ("HH:MM") or timezone (IANA name, e.g. "America/Chicago"); does not pause or resume it."""
     headers = _outbound_headers(ctx)
     body: dict[str, Any] = {}
     if inbox_ids is not None:
@@ -615,9 +632,16 @@ async def update_campaign_settings(
         body["sending_hours_start"] = sending_hours_start
     if sending_hours_end is not None:
         body["sending_hours_end"] = sending_hours_end
+    if timezone is not None:
+        if not timezone.strip():
+            return json.dumps({"error": "timezone must be an IANA name such as 'America/Chicago'"})
+        body["timezone"] = timezone.strip()
     if not body:
         return json.dumps(
-            {"error": "Provide at least one of: inbox_ids, sending_days, sending_hours_start, sending_hours_end"}
+            {
+                "error": "Provide at least one of: inbox_ids, sending_days, sending_hours_start, "
+                "sending_hours_end, timezone"
+            }
         )
     url = f"{_api_base()}/api/campaigns/{campaign_id}"
     async with httpx.AsyncClient(timeout=120.0) as client:

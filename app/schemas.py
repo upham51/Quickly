@@ -1,5 +1,7 @@
 """Pydantic schemas for API and validation."""
-from pydantic import AliasChoices, BaseModel, EmailStr, Field
+from zoneinfo import ZoneInfo
+
+from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator
 from typing import Literal, Optional, Dict, Any, List
 from datetime import datetime, time
 from app.models import WEBHOOK_EVENT_TYPES
@@ -316,6 +318,27 @@ class CustomEmailWrite(BaseModel):
         from_attributes = True
 
 
+def _validate_timezone_name(value: Optional[str]) -> Optional[str]:
+    """Reject IANA names the scheduler cannot load.
+
+    The queue falls back to UTC for an unknown name without saying so, which
+    shifts every send window by hours.  ``None`` and ``""`` pass through (an
+    empty string on update clears the campaign's timezone).
+    """
+    if value is None:
+        return None
+    name = value.strip()
+    if not name:
+        return ""
+    try:
+        ZoneInfo(name)
+    except Exception:
+        raise ValueError(
+            f"Unknown timezone {value!r}; use an IANA name such as 'America/Los_Angeles'"
+        ) from None
+    return name
+
+
 class CampaignCreate(BaseModel):
     name: str
     inbox_ids: List[int]  # at least one; order = priority for slot assignment
@@ -343,6 +366,11 @@ class CampaignCreate(BaseModel):
     # asap = start sending each personalized email as soon as it's written
     custom_sequence_mode: str = "wait_for_all"
 
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone_name(v) or None
+
 
 class CampaignUpdate(BaseModel):
     name: Optional[str] = None
@@ -362,6 +390,11 @@ class CampaignUpdate(BaseModel):
     timezone: Optional[str] = None
     match_lead_provider: Optional[bool] = None
     custom_sequence_mode: Optional[str] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_timezone_name(v)
 
 
 class CampaignStats(BaseModel):

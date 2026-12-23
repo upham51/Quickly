@@ -98,6 +98,24 @@ async def unsubscribe(
     return Response(content=html, media_type="text/html", status_code=status)
 
 
+@router.post("/u/{token}", include_in_schema=False)
+async def unsubscribe_one_click(
+    token: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """RFC 8058 one-click unsubscribe.
+
+    Mail clients (Gmail, Yahoo) POST ``List-Unsubscribe=One-Click`` to the
+    ``List-Unsubscribe`` URL when the message carries
+    ``List-Unsubscribe-Post``.  Run the same flow as the GET page and answer
+    with a short plain-text body; the client never shows it to the recipient.
+    """
+    _html, status = await process_unsubscribe(db, token)
+    if status == 404:
+        return Response(content="Not found", media_type="text/plain", status_code=404)
+    return Response(content="Unsubscribed", media_type="text/plain", status_code=200)
+
+
 @router.get("/api/caddy/ask", include_in_schema=False)
 async def caddy_ask(
     domain: str,
