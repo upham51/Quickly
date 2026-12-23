@@ -2,7 +2,8 @@
 #
 # Runs the suite under tests/ against the in-memory SQLite fallback in
 # tests/conftest.py: no PostgreSQL, no network services, no secrets.
-# Only tests/ is collected, because app/routers/test_mode.py and
+# The React build is replaced by a stub page (see the step below). Only tests/
+# is collected, because app/routers/test_mode.py and
 # scripts/test_subscription.py match pytest's file pattern but are not tests.
 
 name: Tests
@@ -35,6 +36,14 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt pytest pytest-asyncio
+
+      # app.main mounts frontend/dist/assets and serves frontend/dist/index.html.
+      # The React build is not needed for these tests, so stand in a minimal shell.
+      - name: Stub the frontend build output
+        run: |
+          mkdir -p frontend/dist/assets
+          printf '<!doctype html><html><body><div id="root"></div></body></html>\n' > frontend/dist/index.html
+          printf '\n' > frontend/dist/darkmode-init.js
 
       - name: Run tests
         run: pytest -q tests
