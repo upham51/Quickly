@@ -117,9 +117,9 @@ def test_create_campaign_error_shape(mock_api):
 # --- get_campaign_sequence -----------------------------------------------------------
 
 SEQS = [
-    {"id": 21, "position": 1, "subject": "Quick question", "body": "Hi {{first_name}}", "wait_days_after_previous": 0,
+    {"id": 21, "position": 0, "subject": "Quick question", "body": "Hi {{first_name}}", "wait_days_after_previous": 0,
      "is_html": False, "preview_text": None, "sequence_type": "standard", "variants": []},
-    {"id": 22, "position": 2, "subject": "", "body": "Following up", "wait_days_after_previous": 3,
+    {"id": 22, "position": 1, "subject": "", "body": "Following up", "wait_days_after_previous": 3,
      "is_html": False, "preview_text": None, "sequence_type": "standard", "variants": []},
 ]
 
@@ -202,7 +202,7 @@ def test_set_sequence_on_empty_campaign_creates_steps_in_order(seq_api):
     final = [
         {**SEQS[0], "id": 31, "subject": "Step one"},
         {**SEQS[1], "id": 32, "body": "Bump"},
-        {**SEQS[1], "id": 33, "position": 3, "body": "Last note", "wait_days_after_previous": 4},
+        {**SEQS[1], "id": 33, "position": 2, "body": "Last note", "wait_days_after_previous": 4},
     ]
     rec = seq_api([], final=final)
     out = _run(mcp_leads.set_campaign_sequence(_ctx(), 9, NEW_STEPS))
@@ -216,9 +216,9 @@ def test_set_sequence_on_empty_campaign_creates_steps_in_order(seq_api):
     ]
     posts = [_body(c) for c in rec.calls if c.method == "POST"]
     assert posts == [
-        {"subject": "Step one", "body": "Hi {{first_name}}", "wait_days_after_previous": 0, "is_html": None, "position": 1},
-        {"subject": "", "body": "Bump", "wait_days_after_previous": 3, "is_html": None, "position": 2},
-        {"subject": "", "body": "Last note", "wait_days_after_previous": 4, "is_html": False, "position": 3},
+        {"subject": "Step one", "body": "Hi {{first_name}}", "wait_days_after_previous": 0, "is_html": None, "position": 0},
+        {"subject": "", "body": "Bump", "wait_days_after_previous": 3, "is_html": None, "position": 1},
+        {"subject": "", "body": "Last note", "wait_days_after_previous": 4, "is_html": False, "position": 2},
     ]
     _assert_key_forwarded(rec)
     assert [s["step"] for s in out] == [1, 2, 3]
@@ -236,7 +236,7 @@ def test_set_sequence_updates_in_place_then_adds(seq_api):
         "subject": "Step one", "body": "Hi {{first_name}}", "wait_days_after_previous": 0,
         "is_html": None, "preview_text": None,
     }
-    assert _body(rec.calls[4])["position"] == 3
+    assert _body(rec.calls[4])["position"] == 2
 
 
 def test_set_sequence_shorter_removes_leftover_steps_from_the_end(seq_api):

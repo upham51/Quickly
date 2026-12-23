@@ -401,7 +401,9 @@ async def get_reply_thread(ctx: Context, thread_id: str, inbox_id: int | None = 
 def _step_summary(s: dict[str, Any]) -> dict[str, Any]:
     subject = s.get("subject")
     return {
-        "step": s.get("position"),
+        # Positions are 0-based in Quickly (the scheduler matches a queue slot's
+        # sequence_index to Sequence.position); show steps 1-based.
+        "step": (s.get("position") or 0) + 1,
         "id": s.get("id"),
         "subject": subject,
         "reply_in_same_thread": not (subject or "").strip(),
@@ -574,7 +576,9 @@ async def set_campaign_sequence(
             )
             if r.is_error:
                 return _json_response(r)
-        for pos, new in enumerate(clean[len(existing):], start=len(existing) + 1):
+        # 0-based, like the web app: a step stored at position N is sent for queue
+        # slots with sequence_index N, so 1-based steps leave the first email unsent.
+        for pos, new in enumerate(clean[len(existing):], start=len(existing)):
             r = await client.post(f"{base}/sequences", headers=jh, json={**new, "position": pos})
             if r.is_error:
                 return _json_response(r)
