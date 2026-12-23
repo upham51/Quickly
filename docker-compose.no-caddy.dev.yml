@@ -9,7 +9,7 @@ services:
     image: postgres:15-alpine
     restart: unless-stopped
     ports:
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"   # loopback only
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres

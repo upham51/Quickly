@@ -19,7 +19,11 @@ from typing import Any, Awaitable, Callable, Iterator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.campaign_lead_status import normalize_enrollment_status, normalize_interest
+from app.campaign_lead_status import (
+    OPT_OUT_ENROLLMENT_STATUSES,
+    normalize_enrollment_status,
+    normalize_interest,
+)
 from app.models import Campaign, CampaignLead, Lead, LeadReply, Sequence
 from app.queue_ops import reserve_new_leads
 from app.schemas import CampaignLeadAdd
@@ -217,6 +221,7 @@ async def process_csv_import(
 
     added = 0
     already_enrolled = 0
+    suppressed = 0
     errors = 0
     duplicates_in_batch = 0
     duplicate_leads: list[str] = []
@@ -227,7 +232,7 @@ async def process_csv_import(
     rows_done = start_row
 
     async def _flush_pending() -> None:
-        nonlocal added, already_enrolled
+        nonlocal added, already_enrolled, suppressed
         if not pending:
             return
 
@@ -239,7 +244,22 @@ async def process_csv_import(
         existing_ids = [lead.id for lead in existing]
 
         enrolled: set[int] = set()
+        opted_out: set[int] = set()
         if existing_ids:
+            # Never re-enroll a lead that unsubscribed or bounced in any
+            # campaign, whatever skip_duplicates says (same rule as bulk add).
+            opted_out = set(
+                (
+                    await db.execute(
+                        select(CampaignLead.lead_id).where(
+                            CampaignLead.lead_id.in_(existing_ids),
+                            CampaignLead.enrollment_status.in_(
+                                OPT_OUT_ENROLLMENT_STATUSES
+                            ),
+                        )
+                    )
+                ).scalars().all()
+            )
             if skip_duplicates:
                 enrolled = set(
                     (
@@ -265,6 +285,9 @@ async def process_csv_import(
         created = []
         for _row_num, email, name, custom_data, _cells in pending:
             lead = by_email.get(email)
+            if lead is not None and lead.id in opted_out:
+                # Leave a suppressed lead's stored details untouched.
+                continue
             if lead is None:
                 lead = Lead(email=email, name=name, custom_data=custom_data)
                 db.add(lead)
@@ -283,6 +306,9 @@ async def process_csv_import(
         new_rows = []
         for row_num, email, name, custom_data, cells in pending:
             lead = by_email[email]
+            if lead.id in opted_out:
+                suppressed += 1
+                continue
             if lead.id in enrolled:
                 already_enrolled += 1
                 if skip_duplicates and len(duplicate_leads) < 100:
@@ -401,6 +427,7 @@ async def process_csv_import(
                         {
                             "added": added,
                             "already_enrolled": already_enrolled,
+                            "suppressed": suppressed,
                             "duplicates_in_batch": duplicates_in_batch,
                             "errors": errors,
                             "duplicate_leads": list(duplicate_leads),
@@ -413,6 +440,7 @@ async def process_csv_import(
             {
                 "added": added,
                 "already_enrolled": already_enrolled,
+                "suppressed": suppressed,
                 "duplicates_in_batch": duplicates_in_batch,
                 "errors": errors,
                 "duplicate_leads": list(duplicate_leads),
@@ -431,10 +459,15 @@ async def process_csv_import(
     return {
         "added": added,
         "already_enrolled": already_enrolled,
+        "suppressed": suppressed,
         "duplicate_leads": duplicate_leads,
         "duplicates_in_batch": duplicates_in_batch,
         "errors": errors,
-        "total_rows": added + already_enrolled + duplicates_in_batch + errors,
+        "total_rows": added
+        + already_enrolled
+        + suppressed
+        + duplicates_in_batch
+        + errors,
         "verification_lead_ids": verification_lead_ids,
         "needs_bg": needs_bg,
         "rows_done": rows_done,

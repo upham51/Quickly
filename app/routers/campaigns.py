@@ -3524,6 +3524,7 @@ async def import_campaign_leads(
         "ok": True,
         "added": result["added"],
         "already_enrolled": result["already_enrolled"],
+        "suppressed": result["suppressed"],
         "duplicate_leads": result["duplicate_leads"],
         "duplicates_in_batch": result["duplicates_in_batch"],
         "errors": result["errors"],
@@ -3588,6 +3589,7 @@ async def import_campaign_leads_async(
             "row_offset": 0,
             "added": 0,
             "already_enrolled": 0,
+            "suppressed": 0,
             "duplicates_in_batch": 0,
             "errors": 0,
             "duplicate_leads": [],
@@ -3616,7 +3618,13 @@ async def import_campaign_leads_status(
         raise HTTPException(404, "Import job not found")
     counted = sum(
         int(payload.get(key) or 0)
-        for key in ("added", "already_enrolled", "duplicates_in_batch", "errors")
+        for key in (
+            "added",
+            "already_enrolled",
+            "suppressed",
+            "duplicates_in_batch",
+            "errors",
+        )
     )
     return {
         "job_id": job.id,
@@ -3624,6 +3632,7 @@ async def import_campaign_leads_status(
         "row_offset": int(payload.get("row_offset") or 0),
         "added": int(payload.get("added") or 0),
         "already_enrolled": int(payload.get("already_enrolled") or 0),
+        "suppressed": int(payload.get("suppressed") or 0),
         "duplicates_in_batch": int(payload.get("duplicates_in_batch") or 0),
         "errors": int(payload.get("errors") or 0),
         "total_rows": counted,

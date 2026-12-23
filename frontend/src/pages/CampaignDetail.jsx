@@ -943,14 +943,16 @@ function LeadsTab({ leads, leadsPage = 1, leadsTotal = 0, leadsHasMore = false, 
         res = await api.post(`/campaigns/${campaignId}/leads?skip_duplicates=${skipDuplicates}&verify_emails=${verifyEmails}`, confirmPayload);
         if (res.added > 0) setBulk('');
         const errMsg = res.errors ? `, ${res.errors} error(s)` : '';
+        const supMsg = res.suppressed ? `, ${res.suppressed} unsubscribed or bounced skipped` : '';
         notify({
           type: res.added > 0 ? 'success' : 'error',
-          message: `${res.added} added, ${res.already_enrolled} already enrolled${errMsg}`,
+          message: `${res.added} added, ${res.already_enrolled} already enrolled${supMsg}${errMsg}`,
         });
       } else if (importFile) {
         res = await api.upload(`/campaigns/${campaignId}/leads/import?skip_duplicates=${skipDuplicates}&verify_emails=${verifyEmails}`, importFile);
         const dupMsg = res.duplicate_leads?.length ? `, ${res.duplicate_leads.length} duplicate(s) skipped` : '';
-        notify({ type: 'success', message: `Imported: ${res.added} added, ${res.already_enrolled} already enrolled, ${res.errors} errors${dupMsg}` });
+        const supMsg = res.suppressed ? `, ${res.suppressed} unsubscribed or bounced skipped` : '';
+        notify({ type: 'success', message: `Imported: ${res.added} added, ${res.already_enrolled} already enrolled, ${res.errors} errors${supMsg}${dupMsg}` });
       }
       setShowLeadsConfirm(false);
       setConfirmPreview(null);

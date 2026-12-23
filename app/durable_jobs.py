@@ -672,7 +672,13 @@ async def _handle_csv_import(session: AsyncSession, payload: dict[str, Any]) -> 
 
     base = {
         key: int(payload.get(key) or 0)
-        for key in ("added", "already_enrolled", "duplicates_in_batch", "errors")
+        for key in (
+            "added",
+            "already_enrolled",
+            "suppressed",
+            "duplicates_in_batch",
+            "errors",
+        )
     }
     base_duplicates = list(payload.get("duplicate_leads") or [])
 

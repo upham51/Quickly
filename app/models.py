@@ -612,8 +612,12 @@ class GmailAccount(Base):
     id = Column(Integer, primary_key=True, index=True)
     inbox_id = Column(Integer, ForeignKey("inbox.id"), nullable=False, unique=True)
     google_email = Column(String(255), nullable=False)
-    access_token = Column(Text, nullable=False)
-    refresh_token = Column(Text, nullable=False)
+    # Encrypted at rest via EncryptedText (Fernet when QUICKLY_ENCRYPTION_KEY is
+    # set). The SQL type stays TEXT, so no DDL is needed; legacy plaintext rows
+    # keep reading through app.security.decrypt and become ciphertext on the
+    # next token refresh or reconnect.
+    access_token = Column(EncryptedText, nullable=False)
+    refresh_token = Column(EncryptedText, nullable=False)
     token_expiry = Column(DateTime, nullable=True)
     scopes = Column(String(1024), default="https://www.googleapis.com/auth/gmail.send")
     created_at = Column(DateTime, default=_utcnow)
@@ -739,8 +743,9 @@ class Office365Account(Base):
     id = Column(Integer, primary_key=True, index=True)
     inbox_id = Column(Integer, ForeignKey("inbox.id"), nullable=False, unique=True)
     microsoft_email = Column(String(255), nullable=False)
-    access_token = Column(Text, nullable=False)
-    refresh_token = Column(Text, nullable=False)
+    # Encrypted at rest; see GmailAccount for the legacy plaintext fallback.
+    access_token = Column(EncryptedText, nullable=False)
+    refresh_token = Column(EncryptedText, nullable=False)
     token_expiry = Column(DateTime, nullable=True)
     scopes = Column(String(1024), default="Mail.ReadWrite Mail.Send User.Read offline_access")
     created_at = Column(DateTime, default=_utcnow)
