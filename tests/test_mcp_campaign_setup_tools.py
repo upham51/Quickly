@@ -92,7 +92,10 @@ def test_create_campaign_always_paused_and_only_given_fields(mock_api):
 def test_create_campaign_minimal_body(mock_api):
     rec = mock_api({("POST", "/api/campaigns"): (200, CAMP), ("GET", "/api/campaigns/9"): (200, CAMP)})
     _run(mcp_leads.create_campaign(_ctx(), name="X", inbox_ids=[1]))
-    assert _body(rec.calls[0]) == {"name": "X", "inbox_ids": [1], "paused": True}
+    assert _body(rec.calls[0]) == {
+        "name": "X", "inbox_ids": [1], "paused": True, "timezone": mcp_leads.DEFAULT_CAMPAIGN_TIMEZONE,
+    }
+    assert mcp_leads.DEFAULT_CAMPAIGN_TIMEZONE == "America/Los_Angeles"
 
 
 def test_create_campaign_has_no_paused_parameter():
@@ -163,17 +166,19 @@ def _seq_routes(existing, sent=0, after=None):
 
 
 class _SeqRecorder:
-    """Returns the existing steps on the first sequences GET and the final steps afterwards."""
+    """Serves the existing steps until the first renumber, the final steps on the last one."""
 
     def __init__(self, routes, existing, final):
-        self.routes, self.existing, self.final, self.calls, self.seq_gets = routes, existing, final, [], 0
+        self.routes, self.existing, self.final, self.calls, self.normalizes = routes, existing, final, [], 0
 
     def __call__(self, request):
         self.calls.append(request)
         key = (request.method, request.url.path)
         if key == ("GET", "/api/campaigns/9/sequences"):
-            self.seq_gets += 1
-            return httpx.Response(200, json=self.existing if self.seq_gets == 1 else self.final)
+            return httpx.Response(200, json=self.existing)
+        if key == ("POST", "/api/campaigns/9/sequences/normalize"):
+            self.normalizes += 1
+            return httpx.Response(200, json=self.existing if self.normalizes == 1 else self.final)
         if key not in self.routes:
             return httpx.Response(599, json={"unrouted": str(key)})
         status, body = self.routes[key]
@@ -209,12 +214,13 @@ def test_set_sequence_on_empty_campaign_creates_steps_in_order(seq_api):
     assert _calls(rec) == [
         ("GET", "/api/campaigns/9"),
         ("GET", "/api/campaigns/9/sequences"),
+        ("POST", "/api/campaigns/9/sequences/normalize"),
         ("POST", "/api/campaigns/9/sequences"),
         ("POST", "/api/campaigns/9/sequences"),
         ("POST", "/api/campaigns/9/sequences"),
-        ("GET", "/api/campaigns/9/sequences"),
+        ("POST", "/api/campaigns/9/sequences/normalize"),
     ]
-    posts = [_body(c) for c in rec.calls if c.method == "POST"]
+    posts = [_body(c) for c in rec.calls if c.method == "POST" and c.url.path.endswith("/sequences")]
     assert posts == [
         {"subject": "Step one", "body": "Hi {{first_name}}", "wait_days_after_previous": 0, "is_html": None, "position": 0},
         {"subject": "", "body": "Bump", "wait_days_after_previous": 3, "is_html": None, "position": 1},
@@ -227,22 +233,34 @@ def test_set_sequence_on_empty_campaign_creates_steps_in_order(seq_api):
 def test_set_sequence_updates_in_place_then_adds(seq_api):
     rec = seq_api(SEQS)
     _run(mcp_leads.set_campaign_sequence(_ctx(), 9, NEW_STEPS))
-    assert _calls(rec)[2:5] == [
+    assert _calls(rec)[2:6] == [
+        ("POST", "/api/campaigns/9/sequences/normalize"),
         ("PATCH", "/api/campaigns/9/sequences/21"),
         ("PATCH", "/api/campaigns/9/sequences/22"),
         ("POST", "/api/campaigns/9/sequences"),
     ]
-    assert _body(rec.calls[2]) == {
+    assert _body(rec.calls[3]) == {
         "subject": "Step one", "body": "Hi {{first_name}}", "wait_days_after_previous": 0,
         "is_html": None, "preview_text": None,
     }
-    assert _body(rec.calls[4])["position"] == 2
+    assert _body(rec.calls[5])["position"] == 2
+    assert _calls(rec)[-1] == ("POST", "/api/campaigns/9/sequences/normalize")
+
+
+def test_set_sequence_appends_after_highest_position(seq_api):
+    # New steps go after the highest position the renumber call returns,
+    # never at len(existing), so they cannot collide with an existing step.
+    gapped = [{**SEQS[0], "position": 0}, {**SEQS[1], "position": 4}]
+    rec = seq_api(gapped)
+    _run(mcp_leads.set_campaign_sequence(_ctx(), 9, NEW_STEPS))
+    posts = [_body(c) for c in rec.calls if c.method == "POST" and c.url.path.endswith("/sequences")]
+    assert [p["position"] for p in posts] == [5]
 
 
 def test_set_sequence_shorter_removes_leftover_steps_from_the_end(seq_api):
     rec = seq_api(SEQS)
     _run(mcp_leads.set_campaign_sequence(_ctx(), 9, NEW_STEPS[:1]))
-    assert _calls(rec)[2:4] == [
+    assert _calls(rec)[3:5] == [
         ("PATCH", "/api/campaigns/9/sequences/21"),
         ("DELETE", "/api/campaigns/9/sequences/22"),
     ]
@@ -297,6 +315,7 @@ def test_set_sequence_stops_on_write_error(mock_api):
         {
             ("GET", "/api/campaigns/9"): (200, CAMP),
             ("GET", "/api/campaigns/9/sequences"): (200, SEQS),
+            ("POST", "/api/campaigns/9/sequences/normalize"): (200, SEQS),
             ("PATCH", "/api/campaigns/9/sequences/21"): (404, {"detail": "Sequence not found"}),
         }
     )
@@ -329,6 +348,18 @@ def test_update_campaign_settings_all_fields(mock_api):
     assert _body(rec.calls[0]) == {
         "inbox_ids": [1], "sending_days": [0, 2], "sending_hours_start": "07:00", "sending_hours_end": "11:00",
     }
+
+
+def test_update_campaign_settings_sends_timezone(mock_api):
+    rec = mock_api({("PATCH", "/api/campaigns/9"): (200, CAMP), ("GET", "/api/campaigns/9"): (200, CAMP)})
+    _run(mcp_leads.update_campaign_settings(_ctx(), 9, timezone="America/Chicago"))
+    assert _body(rec.calls[0]) == {"timezone": "America/Chicago"}
+
+
+def test_update_campaign_settings_rejects_blank_timezone(mock_api):
+    rec = mock_api({})
+    out = _run(mcp_leads.update_campaign_settings(_ctx(), 9, timezone="  "))
+    assert "error" in out and rec.calls == []
 
 
 def test_update_campaign_settings_cannot_unpause():
@@ -433,6 +464,11 @@ async def test_setup_tools_through_real_app(monkeypatch, session):
         assert upd["sending_days"] == [3, 4]
         assert (upd["sending_hours_start"], upd["sending_hours_end"]) == ("09:30", "15:00")
         assert upd["paused"] is True
+
+        bad_tz = await call(mcp_leads.update_campaign_settings(_ctx(), cid, timezone="Mars/Olympus_Mons"))
+        assert bad_tz["error"] is True and bad_tz["status_code"] == 422
+        tz = await call(mcp_leads.update_campaign_settings(_ctx(), cid, timezone="America/Denver"))
+        assert tz["timezone"] == "America/Denver"
 
         # A campaign with sent mail is protected unless overridden.
         lead = await make_lead(session, email="lead@test.com")

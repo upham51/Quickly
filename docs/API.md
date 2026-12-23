@@ -419,7 +419,7 @@ Add a new sequence step. Triggers queue recalculation.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `position` | int | Yes | Step number (1-based) |
+| `position` | int | Yes | Step position, 0-based (0 = first email). After the insert the campaign's steps are renumbered 0..n-1 in (position, id) order |
 | `subject` | string | No | Email subject (empty = reply in thread) |
 | `body` | string | Yes | Email body (HTML or plain text) |
 | `wait_days_after_previous` | int | Yes | Days to wait after previous step |
@@ -433,6 +433,10 @@ Update a sequence. Recalculates queue if `wait_days_after_previous` changes. Sup
 ### `DELETE /api/campaigns/{id}/sequences/{seq_id}`
 
 Delete a sequence. Remaining sequences are renumbered. Triggers queue recalculation.
+
+### `POST /api/campaigns/{id}/sequences/normalize`
+
+Renumber the campaign's steps to 0..n-1, keeping their order (by position, then id) and ids. Returns the steps. Triggers queue recalculation when anything changed and leads are enrolled. Used by the MCP `set_campaign_sequence` tool; repairs campaigns whose steps were stored 1-based.
 
 ---
 

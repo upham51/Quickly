@@ -14,7 +14,11 @@ from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.campaign_lead_status import LEAD_INTERESTS, normalize_enrollment_status
+from app.campaign_lead_status import (
+    LEAD_INTERESTS,
+    OPT_OUT_ENROLLMENT_STATUSES,
+    normalize_enrollment_status,
+)
 from app.database import get_db
 from app.lead_inbox_resolution import from_inbox_email_by_lead_campaign
 from app.models import (
@@ -1201,6 +1205,10 @@ async def update_lead(
         target = normalize_enrollment_status(data.enrollment_status)
         cl_res = await db.execute(select(CampaignLead).where(CampaignLead.lead_id == lead_id))
         for cl in cl_res.scalars().all():
+            # Opt-outs and bounces are final: a bulk status change must not
+            # quietly re-enroll a lead that unsubscribed or bounced.
+            if cl.enrollment_status in OPT_OUT_ENROLLMENT_STATUSES:
+                continue
             if cl.enrollment_status != target:
                 cl.enrollment_status = target
                 enrollment_changed = True

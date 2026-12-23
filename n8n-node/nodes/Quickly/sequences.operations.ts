@@ -52,10 +52,11 @@ export const sequenceFields: INodeProperties[] = [
     displayName: 'Position',
     name: 'position',
     type: 'number',
-    default: 1,
+    default: 0,
     required: true,
+    description: 'Step position, 0-based (0 is the first email)',
     typeOptions: {
-      minValue: 1,
+      minValue: 0,
     },
     displayOptions: {
       show: {
@@ -146,8 +147,9 @@ export const sequenceFields: INodeProperties[] = [
         displayName: 'Position',
         name: 'position',
         type: 'number',
-        default: 1,
-        typeOptions: { minValue: 1 },
+        default: 0,
+        description: 'Step position, 0-based (0 is the first email)',
+        typeOptions: { minValue: 0 },
       },
       {
         displayName: 'Subject',

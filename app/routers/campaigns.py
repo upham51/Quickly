@@ -38,6 +38,7 @@ from app.models import (
 from app.campaign_lead_status import (
     ENROLLMENT_STATUSES,
     LEAD_INTERESTS,
+    OPT_OUT_ENROLLMENT_STATUSES,
     campaign_lead_may_receive_sends,
     campaign_lead_schedule_eligibility_clause,
     normalize_interest,
@@ -772,6 +773,30 @@ async def duplicate_campaign(campaign_id: int, db: AsyncSession = Depends(get_db
 
 
 # ---- Sequences ----
+async def normalize_sequence_positions(db: AsyncSession, campaign_id: int) -> bool:
+    """Renumber a campaign's steps to 0..n-1, ordered by (position, id).
+
+    The send job joins ``Sequence.position == QueueSlot.sequence_index`` and
+    queue slots are always numbered from 0, so a campaign whose steps were
+    stored 1-based (or with gaps) silently never sends its first step.
+    Returns True when any position changed.
+    """
+    rows = await db.execute(
+        select(Sequence)
+        .where(Sequence.campaign_id == campaign_id)
+        .order_by(Sequence.position, Sequence.id)
+    )
+    changed = False
+    for idx, seq in enumerate(rows.scalars().all()):
+        if seq.position != idx:
+            seq.position = idx
+            changed = True
+    if changed:
+        await db.flush()
+        log.info("normalize_sequence_positions: campaign=%s renumbered to 0-based", campaign_id)
+    return changed
+
+
 @router.get("/{campaign_id}/sequences", response_model=list[SequenceResponse])
 async def list_sequences(campaign_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
@@ -808,7 +833,8 @@ async def create_sequence(
     )
     db.add(seq)
     await db.flush()
-    log.info("create_sequence: campaign=%s position=%s type=%s id=%s", campaign_id, data.position, seq.sequence_type, seq.id)
+    await normalize_sequence_positions(db, campaign_id)
+    log.info("create_sequence: campaign=%s position=%s type=%s id=%s", campaign_id, seq.position, seq.sequence_type, seq.id)
     # If this is a personalized sequence, reconcile existing leads' statuses
     if getattr(seq, "sequence_type", "standard") == "personalized":
         await reconcile_personalized_status(db, campaign_id, background_tasks)
@@ -910,6 +936,8 @@ async def delete_sequence(
     for s in remaining.scalars().all():
         s.position -= 1
     await db.flush()
+    # Also repairs campaigns whose steps were stored 1-based or with gaps.
+    await normalize_sequence_positions(db, campaign_id)
     # If we deleted a personalized sequence, reconcile leads' statuses
     if was_personalized:
         await reconcile_personalized_status(db, campaign_id, background_tasks)
@@ -921,6 +949,38 @@ async def delete_sequence(
 
         await enqueue_global_recalculate(background_tasks)
     return {"ok": True}
+
+
+@router.post("/{campaign_id}/sequences/normalize", response_model=list[SequenceResponse])
+async def normalize_sequences(
+    campaign_id: int,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Renumber this campaign's steps to 0..n-1 (keeps their order and ids)."""
+    result = await db.execute(select(Campaign).where(Campaign.id == campaign_id))
+    if not result.scalar_one_or_none():
+        raise HTTPException(404, "Campaign not found")
+    changed = await normalize_sequence_positions(db, campaign_id)
+    if changed:
+        cl_res = await db.execute(
+            select(CampaignLead.id).where(CampaignLead.campaign_id == campaign_id).limit(1)
+        )
+        has_leads = cl_res.first() is not None
+        await db.commit()
+        if has_leads:
+            from app.routers.schedule import enqueue_global_recalculate
+
+            await enqueue_global_recalculate(background_tasks)
+    rows = await db.execute(
+        select(Sequence)
+        .options(selectinload(Sequence.variants))
+        .where(Sequence.campaign_id == campaign_id)
+        .order_by(Sequence.position)
+    )
+    out = rows.scalars().all()
+    await db.commit()
+    return out
 
 
 # ---- Sequence Variants (A/B testing) ----
@@ -2758,6 +2818,7 @@ async def bulk_add_leads_to_campaign(
     results = []
     added = 0
     already_enrolled = 0
+    suppressed = 0
     errors = 0
     duplicate_leads: list[str] = []
     # Track new enrollments for bulk scheduling after provider detection
@@ -2794,6 +2855,19 @@ async def bulk_add_leads_to_campaign(
                     changed = True
                 if changed:
                     await db.flush()
+
+            # Never re-enroll a lead that unsubscribed or bounced in any
+            # campaign, whatever skip_duplicates says.
+            opted_out = await db.execute(
+                select(CampaignLead.id).where(
+                    CampaignLead.lead_id == lead.id,
+                    CampaignLead.enrollment_status.in_(OPT_OUT_ENROLLMENT_STATUSES),
+                ).limit(1)
+            )
+            if opted_out.first() is not None:
+                results.append({"email": email, "status": "suppressed"})
+                suppressed += 1
+                continue
 
             # Check enrollment
             if skip_duplicates:
@@ -2932,6 +3006,7 @@ async def bulk_add_leads_to_campaign(
         "ok": True,
         "added": added,
         "already_enrolled": already_enrolled,
+        "suppressed": suppressed,
         "duplicate_leads": duplicate_leads,
         "duplicates_in_batch": duplicates_in_batch,
         "errors": errors,

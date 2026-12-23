@@ -257,7 +257,7 @@ async function runSequence(
     case 'create': {
       const extra = ctx.getNodeParameter('sequenceCreateFields', i, {}) as IDataObject;
       const body: IDataObject = {
-        position: ctx.getNodeParameter('position', i, 1),
+        position: ctx.getNodeParameter('position', i, 0),
         body: ctx.getNodeParameter('body', i, ''),
         wait_days_after_previous: ctx.getNodeParameter('wait_days_after_previous', i, 0),
         ...extra,
