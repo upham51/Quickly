@@ -1477,7 +1477,11 @@ Click-tracking redirect. Records a click event and 302-redirects to the original
 
 ### `GET /u/{token}`
 
-Unsubscribe link. Marks the lead as unsubscribed, removes pending queue slots, and shows a confirmation page.
+Unsubscribe page. Shows one **Unsubscribe** button and changes nothing, because mail security scanners open every link in a message. Shows "Already unsubscribed" when that is the case, and returns 404 for an unknown token.
+
+### `POST /u/{token}`
+
+Unsubscribes the lead from the campaign the token names: marks the enrollment `unsubscribed` and removes its pending queue slots. The page's button sends an empty body and gets an HTML confirmation page. A mail client's RFC 8058 request (body `List-Unsubscribe=One-Click`) gets a short `text/plain` answer. Returns 404 for an unknown token.
 
 ### `GET /api/caddy/ask`
 
@@ -1774,7 +1778,7 @@ Email bodies support Jinja2-style template substitution:
 | `{{email}}` | Lead email |
 | `{{company}}` | `custom_data.company` |
 | `{{*}}` | Any key from lead's `custom_data` |
-| `{{unsubscribe_link}}` | Auto-generated one-click unsubscribe URL |
+| `{{unsubscribe_link}}` | Auto-generated unsubscribe URL (opens a page with an Unsubscribe button) |
 | `{{random: a \| b \| c}}` | Picks one option at random per received email |
 
 Template variables are also rendered in the **inbox display name** (the `From:` name) for campaign sends — e.g. an inbox display name of `{{name}} at Acme` produces `Jane Doe at Acme`.

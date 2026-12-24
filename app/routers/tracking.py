@@ -4,6 +4,8 @@ Routes
 ------
 GET /o/{log_id}        — open tracking pixel (1×1 transparent GIF)
 GET /c/{token}         — click-tracking redirect to original URL
+GET /u/{token}         — unsubscribe page (read-only, safe for link scanners)
+POST /u/{token}        — unsubscribe (page button or RFC 8058 one-click)
 GET /api/caddy/ask     — Caddy on_demand_tls domain approval gate
 
 These routes work on any hostname (the app's own domain *or* a custom
@@ -35,6 +37,7 @@ from app.tracking_events import (
     resolve_click_redirect_url,
 )
 from app.client_ip import client_ip_from_request
+from app.unsubscribe_page import unsubscribe_page
 
 log = logging.getLogger("quickly.tracking")
 
@@ -78,42 +81,39 @@ async def click_redirect(
 
 
 @router.get("/u/{token}", include_in_schema=False)
-async def unsubscribe(
+async def unsubscribe_link(
     token: str,
     db: AsyncSession = Depends(get_db),
 ):
-    """Process an unsubscribe request.
+    """Show the unsubscribe page. Changes nothing.
 
-    Works both as a one-click server-side action (no browser needed – the
-    email client just fires a POST/GET) and as a human-readable page when
-    opened in a browser.  The token encodes the (lead, campaign) pair so we
-    know exactly which campaign to stop.
-
-    Actions:
-      1. Mark this lead's **enrollment** in that campaign as ``unsubscribed``.
-      2. Delete remaining ``QueueSlot`` rows for this lead+campaign so no
-         further emails are dispatched.
+    Link scanners (Microsoft 365 and others) open this URL seconds after a
+    message arrives, so the opt-out only happens on POST: from the button on
+    this page, or from a mail client's one-click request.
     """
-    html, status = await process_unsubscribe(db, token)
+    html, status = await unsubscribe_page(db, token)
     return Response(content=html, media_type="text/html", status_code=status)
 
 
 @router.post("/u/{token}", include_in_schema=False)
-async def unsubscribe_one_click(
+async def unsubscribe(
     token: str,
+    request: Request = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """RFC 8058 one-click unsubscribe.
+    """Unsubscribe the lead from the campaign the token names.
 
-    Mail clients (Gmail, Yahoo) POST ``List-Unsubscribe=One-Click`` to the
-    ``List-Unsubscribe`` URL when the message carries
-    ``List-Unsubscribe-Post``.  Run the same flow as the GET page and answer
-    with a short plain-text body; the client never shows it to the recipient.
+    Marks the enrollment ``unsubscribed`` and deletes its pending ``QueueSlot``
+    rows. Mail clients (Gmail, Yahoo) POST ``List-Unsubscribe=One-Click`` here
+    (RFC 8058) and get a short plain-text answer they never show; the button on
+    the GET page gets the HTML page.
     """
-    _html, status = await process_unsubscribe(db, token)
-    if status == 404:
-        return Response(content="Not found", media_type="text/plain", status_code=404)
-    return Response(content="Unsubscribed", media_type="text/plain", status_code=200)
+    body = await request.body() if request is not None else b""
+    html, status = await process_unsubscribe(db, token)
+    if b"List-Unsubscribe=One-Click" in body:
+        text = "Not found" if status == 404 else "Unsubscribed"
+        return Response(content=text, media_type="text/plain", status_code=status)
+    return Response(content=html, media_type="text/html", status_code=status)
 
 
 @router.get("/api/caddy/ask", include_in_schema=False)
