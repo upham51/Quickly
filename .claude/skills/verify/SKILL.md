@@ -40,7 +40,8 @@ Check the ones your change could touch. Each must end the way it says.
 3. Send in test mode. With test mode on, an inbox with no connected account and two `example.com` leads, start the campaign: the schedule shows step 0 first for each lead, inside the campaign's days and hours in its timezone; the send job logs a simulated send; sent counts rise in analytics. Nothing is delivered.
 4. Opt-outs are final. `GET /u/{token}` shows a page with one Unsubscribe button and leaves the enrollment and its queue slots as they are, however often it is opened. `POST /u/{token}`, from that button or with body `List-Unsubscribe=One-Click`, marks the lead unsubscribed in every campaign and removes its slots (an unknown token gives 404 on both). A lead `PATCH` with a new `enrollment_status` leaves unsubscribed and bounced enrollments as they are, and a bulk add of that lead to another campaign reports it as `suppressed`. A reply whose own words ask to stop also stops every campaign, in all three mailbox types and with AI off; an out of office note, a bounce or our quoted footer does not.
 5. Timezones. Creating or updating a campaign with a name that is not an IANA timezone returns 422; a valid one such as `America/Los_Angeles` is saved.
-6. Paused means silent. Pausing a campaign or an inbox stops its sends; resuming picks up without sending any step twice.
+6. Lead replies over MCP. In test mode, `reply_to_lead` on a received lead message returns `sent: true` with `simulated: true` and adds one sent message to that thread. The same call again is refused as `already_sent`, an unsubscribed lead as `opted_out_or_bounced`, and the campaign's paused state does not change.
+7. Paused means silent. Pausing a campaign or an inbox stops its sends; resuming picks up without sending any step twice.
 
 ## 5. Screenshots
 

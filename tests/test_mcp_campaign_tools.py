@@ -52,8 +52,20 @@ def test_mcp_sequence_tools_are_only_the_approved_ones():
     assert {n for n in _tool_names() if "sequence" in n} == APPROVED_SEQUENCE_TOOLS
 
 
+# The owner approved exactly one tool that sends email: a checked reply in an existing
+# lead thread. Any other must be approved and listed here.
+APPROVED_REPLY_TOOLS = {"reply_to_lead"}
+
+
+def test_mcp_reply_tools_are_only_the_approved_one():
+    import inspect
+
+    assert {n for n in _tool_names() if n.startswith("reply")} == APPROVED_REPLY_TOOLS
+    assert inspect.getsource(mcp_leads).count("/api/unibox/reply") == 1
+
+
 def test_mcp_module_never_calls_send_or_variant_endpoints():
-    """No tool may reach an endpoint that sends email or edits A/B variants."""
+    """No tool may reach the open-ended send routes or edit A/B variants."""
     import inspect
 
     src = inspect.getsource(mcp_leads)

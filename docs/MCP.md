@@ -49,6 +49,7 @@ MCP requests are checked before the MCP session runs. Tool calls that proxy to t
 | `list_reply_threads` | `GET /api/unibox` (`leads_only` default true, `page` default 1, `page_size` default 25) |
 | `get_unread_reply_count` | `GET /api/unibox/notifications`: threads with an unread lead reply |
 | `get_reply_thread` | `GET /api/unibox/threads/{thread_id}` (optional `inbox_id`); read only, does not mark the thread read |
+| `reply_to_lead` | `POST /api/unibox/reply`: **sends one plain text email** to a lead, right away, in the thread they wrote in. Takes `thread_id`, `message_id` (the lead message being answered), `to_email` (must be who wrote it), `body`, optional `inbox_id`. See [Replying to a lead](#replying-to-a-lead) |
 | `create_campaign` | `POST /api/campaigns` with `paused: true` always (no way to create it unpaused), then `GET` to return it. Takes `name`, `inbox_ids` and optional `sending_days`, `sending_hours_start`/`end`, `timezone`, `send_all_as_text`, `track_opens`, `track_clicks`, `stop_on_reply`, `add_unsubscribe_header`, `add_one_click_unsubscribe` |
 | `get_campaign_sequence` | `GET /api/campaigns/{id}/sequences`, as `step`, `subject`, `reply_in_same_thread`, `body` (raw, placeholders unrendered), `delay_days`, plus `is_html`, `preview_text`, `sequence_type`, `variant_count` |
 | `set_campaign_sequence` | Replaces all steps with `steps: [{subject, body, delay_days, is_html?}]`. Updates existing steps in place (`PATCH`), adds extra ones (`POST`), removes leftovers from the end (`DELETE .../sequences/{seq_id}`), then returns the steps read back. Refuses if the campaign has sent any email unless `allow_after_sending=true`, and refuses if a current step has A/B variants or is personalized |
@@ -58,9 +59,31 @@ Standalone lead creation is not exposed as a separate MCP tool; use `add_campaig
 
 ### Which tools change data
 
-These tools change data: `set_campaign_paused`, `create_campaign`, `set_campaign_sequence`, `update_campaign_settings`, `update_lead`, `delete_lead` and `add_campaign_leads`. Every other tool is read only.
+These tools change data: `set_campaign_paused`, `create_campaign`, `set_campaign_sequence`, `update_campaign_settings`, `update_lead`, `delete_lead`, `add_campaign_leads` and `reply_to_lead`. Every other tool is read only.
 
-No MCP tool sends email, edits A/B variants, deletes campaigns or inboxes, changes inbox settings, or edits app settings. `set_campaign_sequence` can remove a campaign's own trailing steps when the new sequence is shorter. Campaigns created through MCP start paused; only `set_campaign_paused` starts sending.
+`reply_to_lead` is the only MCP tool that sends email itself. No MCP tool starts a new conversation, sends in bulk, edits A/B variants, deletes campaigns or inboxes, changes inbox settings, or edits app settings. `set_campaign_sequence` can remove a campaign's own trailing steps when the new sequence is shorter. Campaigns created through MCP start paused; only `set_campaign_paused` starts sending.
+
+### Replying to a lead
+
+`reply_to_lead` emails a real person immediately, so an assistant should call it only after the user has approved that exact text for that recipient. It works while campaigns are paused and never starts one.
+
+The caller picks a received message and says who it expects to answer. The inbox, thread and subject come from the stored thread, and `body` is sent as given. Like a reply typed in the Unibox, it is not a campaign step: it does not count against the inbox's daily campaign limit or appear in campaign sent counts.
+
+The result always has `sent`:
+
+| `sent` | Meaning |
+|--------|---------|
+| `true` | The provider accepted it. `simulated: true` means test mode was on and nothing was delivered |
+| `false` | Nothing went out. `code` and `reason` say why |
+| `null` | Not confirmed. It may have gone out, so read the thread again before any retry |
+
+It refuses (`code` in brackets):
+
+1. A lead who unsubscribed or bounced in any campaign (`opted_out_or_bounced`), or a thread where someone asked for no more emails (`asked_to_stop`).
+2. A bounce notice or automatic reply (`automatic_message`), one of your own inboxes (`own_inbox`), or a sender who is neither a lead nor writing in a thread sent to exactly one lead (`not_a_lead`).
+3. A `to_email` that did not write that message (`wrong_recipient`), or a message that is not the lead's latest (`newer_message`).
+4. The same text already sent in that thread (`already_sent`), ignoring spacing.
+5. Empty text (`empty_body`) or an unfilled `{{placeholder}}` (`placeholder`).
 
 ### Placeholders in step subjects and bodies
 
