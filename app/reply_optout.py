@@ -110,7 +110,6 @@ _POLITE = r"(?:(?:please|pls|plz|kindly|just|hi|hello|thanks|thank you)[\s,.!]*)
 _ME = r"(?:me|us)"
 _MAIL = r"(?:e-?mails?|e-?mailing|messages?|messaging|mail|spam|contact(?:ing)?|writing)"
 _NOT = r"(?<!don't )(?<!do not )(?<!dont )(?<!never )(?<!didn't )"
-_CALL_INSTEAD_RE = re.compile(r"\b(?:call|text|phone|ring)\s+me\b")
 
 # The whole line is the request: "Stop", "Unsubscribe please", "Remove me."
 _WHOLE_LINE_RE = re.compile(
@@ -132,7 +131,9 @@ _IN_SENTENCE_RES = [
         r"\b(?:i|we)(?:'d| would)? (?:want|like|wish|need) to (?:unsubscribe|opt out|be (?:removed|taken off))\b",
         r"\bhow (?:do|can) (?:i|we) (?:unsubscribe|opt out)\b",
         rf"\b(?:do not|don't|dont|never) (?:e-?mail|contact|message|write(?: to)?) {_ME}"
-        r"(?:[\s,]+(?:again|any ?more|any further|further|ever|please|thanks|thank you))*\s*$",
+        r"(?:[\s,]+(?:again|any ?more|any further|further|ever|please|thanks|thank you))*"
+        # "Don't email me, call me" is still a no to email.
+        r"\s*(?:$|[\s,]*(?:(?:and|but|just|please|instead)\s+)*(?:call|phone|text|ring) me\b)",
         rf"\bleave {_ME} alone\b",
         r"\bcease and desist\b",
     )
@@ -162,10 +163,9 @@ def asks_to_stop(
     if any(_WHOLE_LINE_RE.match(line) for line in lines[:3]):
         return True
 
-    # Mail apps wrap long lines, so read the rest as sentences.
-    for sentence in _SENTENCE_RE.split(" ".join(lines)):
-        if _CALL_INSTEAD_RE.search(sentence):
-            continue
+    # Joined, because mail apps wrap long lines; and line by line, because an
+    # unpunctuated last line would otherwise run into the signature.
+    for sentence in (s for text in (" ".join(lines), *lines) for s in _SENTENCE_RE.split(text)):
         if any(rx.search(sentence) for rx in _IN_SENTENCE_RES):
             return True
 
