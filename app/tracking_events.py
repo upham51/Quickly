@@ -14,10 +14,11 @@ import os
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import time as time_provider
+from app.campaign_lead_status import OPT_OUT_ENROLLMENT_STATUSES
 from app.models import (
     CampaignLead,
     EmailClick,
@@ -51,7 +52,7 @@ def _dedupe_seconds_from_env() -> int:
 
 TRACKING_DEDUPE_SECONDS = _dedupe_seconds_from_env()
 
-_UNSUBSCRIBE_HTML = """<!DOCTYPE html>
+_STATUS_PAGE_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -71,18 +72,24 @@ _UNSUBSCRIBE_HTML = """<!DOCTYPE html>
 <body>
   <div class="card">
     <div class="icon">✓</div>
-    <h1>You've been unsubscribed</h1>
-    <p>You will no longer receive emails from us.<br>
-       If this was a mistake please contact the sender directly.</p>
+    <h1>__HEADING__</h1>
+    <p>__TEXT__</p>
   </div>
 </body>
 </html>"""
 
-ALREADY_UNSUBSCRIBED_HTML = _UNSUBSCRIBE_HTML.replace(
+
+def _status_page(heading: str, text: str) -> str:
+    return _STATUS_PAGE_HTML.replace("__HEADING__", heading).replace("__TEXT__", text)
+
+
+UNSUBSCRIBED_HTML = _status_page(
     "You've been unsubscribed",
+    "You will no longer receive emails from us.<br>"
+    "If this was a mistake please contact the sender directly.",
+)
+ALREADY_UNSUBSCRIBED_HTML = _status_page(
     "Already unsubscribed",
-).replace(
-    "You will no longer receive emails from us.<br>If this was a mistake please contact the sender directly.",
     "You are already unsubscribed and will not receive any more emails from us.",
 )
 
@@ -228,65 +235,82 @@ async def record_email_click(db: AsyncSession, token: str, ip: str | None) -> bo
     return True
 
 
+def enrollments_of_person(lead_id: int):
+    """Every enrollment of the person behind *lead_id*, matched by email address.
+
+    An opt-out is about the person, not one campaign, and the same address can
+    sit on more than one lead row in different letter case.
+    """
+    email = select(func.lower(Lead.email)).where(Lead.id == lead_id).scalar_subquery()
+    return (
+        select(CampaignLead)
+        .join(Lead, Lead.id == CampaignLead.lead_id)
+        .where(func.lower(Lead.email) == email)
+        .order_by(CampaignLead.id)
+    )
+
+
 async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:
-    """Run unsubscribe flow; return (html_body, http_status)."""
+    """Opt the person out of every campaign; return (html_body, http_status).
+
+    The page promises no more emails, so this marks every enrollment of that
+    email address ``unsubscribed`` and drops its pending slots. A ``bounced``
+    enrollment keeps its status: it already blocks sending.
+    """
     result = await db.execute(select(LeadUnsubscribeToken).where(LeadUnsubscribeToken.token == token))
     row = result.scalar_one_or_none()
     if not row:
         return INVALID_UNSUBSCRIBE_HTML, 404
 
-    lead_res = await db.execute(select(Lead).where(Lead.id == row.lead_id))
-    lead = lead_res.scalar_one_or_none()
+    lead_email = (
+        await db.execute(select(Lead.email).where(Lead.id == row.lead_id))
+    ).scalar_one_or_none() or ""
+    enrollments = (await db.execute(enrollments_of_person(row.lead_id))).scalars().all()
 
-    already_done = False
-    cl_res = await db.execute(
-        select(CampaignLead).where(
-            CampaignLead.lead_id == row.lead_id,
-            CampaignLead.campaign_id == row.campaign_id,
+    changed: list[tuple[int, int, str]] = []  # (lead_id, campaign_id, old status)
+    for cl in enrollments:
+        if cl.enrollment_status in OPT_OUT_ENROLLMENT_STATUSES:
+            continue
+        changed.append((cl.lead_id, cl.campaign_id, cl.enrollment_status or "active"))
+        cl.enrollment_status = "unsubscribed"
+        cl.interest_status = None
+    if enrollments:
+        await db.execute(
+            delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_([cl.id for cl in enrollments]))
         )
-    )
-    cl = cl_res.scalar_one_or_none()
-    if not cl:
-        already_done = True
-    else:
-        if cl.enrollment_status == "unsubscribed":
-            already_done = True
-        else:
-            cl.enrollment_status = "unsubscribed"
-            cl.interest_status = None
-            log.info(
-                "Unsubscribed lead_id=%s via campaign_id=%s token=%s",
-                row.lead_id,
-                row.campaign_id,
-                token,
-            )
-        await db.execute(delete(QueueSlot).where(QueueSlot.campaign_lead_id == cl.id))
-
     await db.commit()
 
-    if not already_done and lead and cl:
-        await fire_webhook_event(
-            db,
-            "lead.unsubscribed",
-            {
-                "lead_id": row.lead_id,
-                "lead_email": lead.email if lead else "",
-                "campaign_id": row.campaign_id,
-                "timestamp": time_provider.utcnow().isoformat() + "Z",
-            },
-        )
+    if not changed:
+        return ALREADY_UNSUBSCRIBED_HTML, 200
+
+    log.info(
+        "Unsubscribed lead_id=%s via campaign_id=%s, campaigns stopped=%s",
+        row.lead_id,
+        row.campaign_id,
+        [campaign_id for _, campaign_id, _ in changed],
+    )
+    timestamp = time_provider.utcnow().isoformat() + "Z"
+    await fire_webhook_event(
+        db,
+        "lead.unsubscribed",
+        {
+            "lead_id": row.lead_id,
+            "lead_email": lead_email,
+            "campaign_id": row.campaign_id,
+            "timestamp": timestamp,
+        },
+    )
+    for lead_id, campaign_id, old_status in changed:
         await fire_webhook_event(
             db,
             "lead.status_changed",
             {
-                "lead_id": row.lead_id,
-                "lead_email": lead.email if lead else "",
-                "campaign_id": row.campaign_id,
-                "old_enrollment_status": "active",
+                "lead_id": lead_id,
+                "lead_email": lead_email,
+                "campaign_id": campaign_id,
+                "old_enrollment_status": old_status,
                 "new_enrollment_status": "unsubscribed",
-                "timestamp": time_provider.utcnow().isoformat() + "Z",
+                "timestamp": timestamp,
             },
         )
-
-    html = ALREADY_UNSUBSCRIBED_HTML if already_done else _UNSUBSCRIBE_HTML
-    return html, 200
+    return UNSUBSCRIBED_HTML, 200

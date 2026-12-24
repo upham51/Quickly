@@ -101,9 +101,9 @@ async def unsubscribe(
     request: Request = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Unsubscribe the lead from the campaign the token names.
+    """Unsubscribe the person behind the token from every campaign.
 
-    Marks the enrollment ``unsubscribed`` and deletes its pending ``QueueSlot``
+    Marks their enrollments ``unsubscribed`` and deletes the pending ``QueueSlot``
     rows. Mail clients (Gmail, Yahoo) POST ``List-Unsubscribe=One-Click`` here
     (RFC 8058) and get a short plain-text answer they never show; the button on
     the GET page gets the HTML page.

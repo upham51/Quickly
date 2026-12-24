@@ -1481,7 +1481,7 @@ Unsubscribe page. Shows one **Unsubscribe** button and changes nothing, because 
 
 ### `POST /u/{token}`
 
-Unsubscribes the lead from the campaign the token names: marks the enrollment `unsubscribed` and removes its pending queue slots. The page's button sends an empty body and gets an HTML confirmation page. A mail client's RFC 8058 request (body `List-Unsubscribe=One-Click`) gets a short `text/plain` answer. Returns 404 for an unknown token.
+Unsubscribes the person from every campaign: marks all enrollments of that email address `unsubscribed` and removes their pending queue slots. `bounced` enrollments keep their status. The page's button sends an empty body and gets an HTML confirmation page. A mail client's RFC 8058 request (body `List-Unsubscribe=One-Click`) gets a short `text/plain` answer. Returns 404 for an unknown token.
 
 ### `GET /api/caddy/ask`
 
