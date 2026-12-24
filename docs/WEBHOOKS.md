@@ -197,7 +197,7 @@ Fires when an incoming message is matched to a known lead.
 
 ### `lead.unsubscribed`
 
-Fires when a lead unsubscribes: with the button on the unsubscribe page, or with their mail client's one-click unsubscribe. Opening the link does not fire it. It fires once, with the campaign the link came from; `lead.status_changed` fires for each campaign that stopped.
+Fires when a lead unsubscribes: with the button on the unsubscribe page, with their mail client's one-click unsubscribe, or by replying with a request to stop. Opening the link does not fire it. It fires once, with the campaign the link or reply belongs to; `lead.status_changed` fires for each campaign that stopped. When only the AI classifier recognises the request, it fires once for each campaign the reply belongs to, with `classification` and `reply_snippet`, and no `lead.status_changed` follows.
 
 ```json
 {

@@ -30,11 +30,13 @@ from app.models import (
     GmailAccount, GmailMessage, GmailSyncState, GmailThread,
     Office365Account, Office365Message, Office365SyncState, Office365Thread,
     SmtpAccount, SmtpMessage, SmtpSyncState, SmtpThread,
-    Inbox, Lead, LeadReply, EmailLog, CampaignLead, QueueSlot,
+    Inbox, Lead, LeadReply, EmailLog, CampaignLead, QueueSlot, Sequence, SequenceVariant,
 )
+from app.reply_optout import asks_to_stop, is_automatic_message, typed_lines
+from app.tracking_events import fire_opt_out_events, opt_out_person
 from app.routers.gmail_oauth import refresh_access_token
 from app.routers.office365_oauth import refresh_access_token as refresh_office365_token
-from app.campaign_lead_status import ENROLLMENT_STATUSES, LEAD_INTERESTS
+from app.campaign_lead_status import ENROLLMENT_STATUSES, LEAD_INTERESTS, OPT_OUT_ENROLLMENT_STATUSES
 
 log = logging.getLogger("quickly.unibox")
 
@@ -691,6 +693,61 @@ async def _fire_lead_reply_webhook_bg(data: dict[str, Any]) -> None:
         log.warning("Background lead-reply webhook task failed: %s", exc)
 
 
+async def _has_replied(db: AsyncSession, lead_id: int, campaign_ids: list[int]) -> bool:
+    """True when a reply from this lead is already recorded in one of the campaigns."""
+    found = await db.execute(
+        select(LeadReply.id)
+        .where(LeadReply.lead_id == lead_id, LeadReply.campaign_id.in_(campaign_ids))
+        .limit(1)
+    )
+    return found.scalar_one_or_none() is not None
+
+
+async def _opt_out_if_asked(
+    db: AsyncSession,
+    *,
+    lead: Lead,
+    lead_email: str,
+    campaign_ids: list[int],
+    plain: str,
+    html: str,
+    first_reply: bool,
+) -> bool:
+    """Stop every campaign for *lead* when their reply asks for it.
+
+    Runs in the sync transaction, not a background task, so a restart cannot
+    lose the request. The caller has already ruled out automatic mail.
+    """
+    steps = select(Sequence.body).where(Sequence.campaign_id.in_(campaign_ids))
+    variants = (
+        select(SequenceVariant.body)
+        .join(Sequence, Sequence.id == SequenceVariant.sequence_id)
+        .where(Sequence.campaign_id.in_(campaign_ids))
+    )
+    sent_bodies = [*(await db.execute(steps)).scalars(), *(await db.execute(variants)).scalars()]
+    if not asks_to_stop(plain, html, sent_bodies=sent_bodies, first_reply=first_reply):
+        return False
+
+    changed = await opt_out_person(db, lead.id)
+    await db.flush()
+    if changed:
+        log.info(
+            "Reply asked to stop: lead_id=%s campaigns stopped=%s",
+            lead.id, [campaign_id for _, campaign_id, _ in changed],
+        )
+        try:
+            await fire_opt_out_events(
+                db,
+                lead_id=lead.id,
+                lead_email=lead_email,
+                campaign_id=campaign_ids[0] if campaign_ids else changed[0][1],
+                changed=changed,
+            )
+        except Exception:
+            log.exception("Failed to fire opt-out webhooks for lead_id=%s", lead.id)
+    return True
+
+
 async def _classify_and_notify_bg(
     lead_id: int,
     lead_email: str,
@@ -698,8 +755,12 @@ async def _classify_and_notify_bg(
     campaign_ids: list[int],
     reply_text: str,
     thread_id: str = "",
+    automatic: bool = False,
 ) -> None:
     """Background task: classify a lead reply with AI and fire interest webhooks.
+
+    *automatic* marks out of office notes and other mail no person typed; the
+    AI may not turn one of those into an opt-out.
 
     On classification failure the normal lead.replied webhook was already sent,
     so we simply log and move on.
@@ -775,6 +836,8 @@ async def _classify_and_notify_bg(
                     if seq:
                         email_body = seq.body or ""
 
+            # Without the quoted original, whose footer talks about stopping.
+            reply_text = "\n".join(typed_lines(reply_text)) or reply_text
             classification = await classify_reply(
                 session, reply_text,
                 email_subject=email_subject,
@@ -783,6 +846,8 @@ async def _classify_and_notify_bg(
             )
             if classification is None:
                 return  # classifier failed — normal webhook already sent
+            if classification == "unsubscribed" and automatic:
+                classification = "auto_reply"
 
             from app.models import CampaignLead as _CL
 
@@ -798,10 +863,9 @@ async def _classify_and_notify_bg(
                 if not cl:
                     continue
                 _cl_ids.append(cl.id)
-                if classification == "unsubscribed":
-                    cl.enrollment_status = "unsubscribed"
-                    cl.interest_status = None
-                elif classification == "wrong_person":
+                if cl.enrollment_status in OPT_OUT_ENROLLMENT_STATUSES:
+                    continue  # opt-outs are final
+                if classification == "wrong_person":
                     cl.enrollment_status = "wrong_person"
                     cl.interest_status = None
                 elif classification in ("not_interested", "out_of_office"):
@@ -811,6 +875,8 @@ async def _classify_and_notify_bg(
                 elif classification == "interested":
                     cl.interest_status = "interested"
 
+            if classification == "unsubscribed":
+                await opt_out_person(session, lead_id)
             await session.flush()
             # Lead-scoped repair, not an inline full rebuild: recalculate only
             # the enrollments whose classification just changed.
@@ -1009,6 +1075,7 @@ async def _upsert_message_from_gmail(
                     )
                     campaign_ids = [r[0] for r in cl_res.all()]
 
+            first_reply = not await _has_replied(db, lead.id, campaign_ids)
             for camp_id in campaign_ids:
                 existing_reply = await db.execute(
                     select(LeadReply).where(
@@ -1075,19 +1142,35 @@ async def _upsert_message_from_gmail(
             )
             # Webhook fires in the background after current transaction commits.
             asyncio.create_task(_fire_lead_reply_webhook_bg(webhook_data))
+            automatic = is_automatic_message(
+                [(h["name"], h["value"]) for h in _parse_headers(headers_json)],
+                _header_value(headers_json, "Subject"),
+                from_email_addr,
+            )
+            opted_out = not automatic and await _opt_out_if_asked(
+                db,
+                lead=lead,
+                lead_email=reply_from_addr,
+                campaign_ids=campaign_ids,
+                plain=body_plain or ("" if body_html else snippet),
+                html=body_html,
+                first_reply=first_reply,
+            )
             # AI classification fires in a separate background task.
             # It uses the body of the reply message for classification.
-            reply_body = body_plain or body_html or snippet or ""
-            asyncio.create_task(
-                _classify_and_notify_bg(
-                    lead_id=lead.id,
-                    lead_email=reply_from_addr,
-                    lead_name=lead.name or "",
-                    campaign_ids=campaign_ids,
-                    reply_text=reply_body,
-                    thread_id=thread_id,
+            if not opted_out:
+                reply_body = body_plain or body_html or snippet or ""
+                asyncio.create_task(
+                    _classify_and_notify_bg(
+                        lead_id=lead.id,
+                        lead_email=reply_from_addr,
+                        lead_name=lead.name or "",
+                        campaign_ids=campaign_ids,
+                        reply_text=reply_body,
+                        thread_id=thread_id,
+                        automatic=automatic,
+                    )
                 )
-            )
     # -----------------------------------------------------------------------
 
     # ---------- NDR / bounce detection (mailer-daemon messages) ----------
@@ -1788,6 +1871,7 @@ async def _process_smtp_inbound_message(
                 )
                 campaign_ids = [r[0] for r in cl_res.all()]
 
+        first_reply = not await _has_replied(db, lead.id, campaign_ids)
         for camp_id in campaign_ids:
             existing_reply = await db.execute(
                 select(LeadReply).where(
@@ -1843,17 +1927,29 @@ async def _process_smtp_inbound_message(
             )
         )
         asyncio.create_task(_fire_lead_reply_webhook_bg(webhook_data))
-        reply_body = parsed.get("body_plain") or parsed.get("body_html") or parsed.get("snippet") or ""
-        asyncio.create_task(
-            _classify_and_notify_bg(
-                lead_id=lead.id,
-                lead_email=from_addr or lead.email,
-                lead_name=lead.name or "",
-                campaign_ids=campaign_ids,
-                reply_text=reply_body,
-                thread_id=thread_key,
-            )
+        automatic = is_automatic_message(parsed.get("headers") or [], subject_hdr, from_addr)
+        opted_out = not automatic and await _opt_out_if_asked(
+            db,
+            lead=lead,
+            lead_email=from_addr or lead.email,
+            campaign_ids=campaign_ids,
+            plain=parsed.get("body_plain") or "",
+            html=parsed.get("body_html") or "",
+            first_reply=first_reply,
         )
+        if not opted_out:
+            reply_body = parsed.get("body_plain") or parsed.get("body_html") or parsed.get("snippet") or ""
+            asyncio.create_task(
+                _classify_and_notify_bg(
+                    lead_id=lead.id,
+                    lead_email=from_addr or lead.email,
+                    lead_name=lead.name or "",
+                    campaign_ids=campaign_ids,
+                    reply_text=reply_body,
+                    thread_id=thread_key,
+                    automatic=automatic,
+                )
+            )
     else:
         # No known lead — still mark lead threads where the recipient is a lead
         # (e.g. a manually-received message to a known contact).
@@ -4146,6 +4242,7 @@ async def _detect_o365_lead_replies(
                 )
                 campaign_ids = [r[0] for r in cl_res.all()]
 
+        first_reply = not await _has_replied(db, lead.id, campaign_ids)
         for camp_id in campaign_ids:
             existing_reply = await db.execute(
                 select(LeadReply).where(
@@ -4202,6 +4299,22 @@ async def _detect_o365_lead_replies(
             log.info(
                 "O365 lead reply detected: lead=%s campaign=%s inbox=%s conv=%s",
                 lead.email, camp_id, inbox.id, conv_id,
+            )
+
+        # Graph does not return the raw headers here; Exchange marks automatic
+        # mail in the subject ("Automatic reply:", "Undeliverable:").
+        if not is_automatic_message([], str(msg.get("subject") or ""), from_addr):
+            body = msg.get("body") or {}
+            is_html = str(body.get("contentType") or "").lower() == "html"
+            content = str(body.get("content") or "")
+            await _opt_out_if_asked(
+                db,
+                lead=lead,
+                lead_email=from_addr,
+                campaign_ids=campaign_ids,
+                plain="" if is_html else content,
+                html=content if is_html else "",
+                first_reply=first_reply,
             )
 
     # ── NDR / delayed bounce detection ────────────────────────────────────

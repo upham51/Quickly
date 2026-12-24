@@ -454,4 +454,5 @@ def parse_imap_message(raw: bytes) -> dict:
         "body_html": body_html or "",
         "date": date_dt or datetime.utcnow(),
         "snippet": snippet,
+        "headers": [(name, str(value)) for name, value in msg.items()],
     }

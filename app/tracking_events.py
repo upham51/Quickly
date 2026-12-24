@@ -250,24 +250,15 @@ def enrollments_of_person(lead_id: int):
     )
 
 
-async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:
-    """Opt the person out of every campaign; return (html_body, http_status).
+async def opt_out_person(db: AsyncSession, lead_id: int) -> list[tuple[int, int, str]]:
+    """Stop every campaign for the person behind *lead_id*. Does not commit.
 
-    The page promises no more emails, so this marks every enrollment of that
-    email address ``unsubscribed`` and drops its pending slots. A ``bounced``
-    enrollment keeps its status: it already blocks sending.
+    Marks their enrollments ``unsubscribed`` and drops the pending slots. A
+    ``bounced`` enrollment keeps its status: it already blocks sending. Returns
+    ``(lead_id, campaign_id, old status)`` for each enrollment that changed.
     """
-    result = await db.execute(select(LeadUnsubscribeToken).where(LeadUnsubscribeToken.token == token))
-    row = result.scalar_one_or_none()
-    if not row:
-        return INVALID_UNSUBSCRIBE_HTML, 404
-
-    lead_email = (
-        await db.execute(select(Lead.email).where(Lead.id == row.lead_id))
-    ).scalar_one_or_none() or ""
-    enrollments = (await db.execute(enrollments_of_person(row.lead_id))).scalars().all()
-
-    changed: list[tuple[int, int, str]] = []  # (lead_id, campaign_id, old status)
+    enrollments = (await db.execute(enrollments_of_person(lead_id))).scalars().all()
+    changed: list[tuple[int, int, str]] = []
     for cl in enrollments:
         if cl.enrollment_status in OPT_OUT_ENROLLMENT_STATUSES:
             continue
@@ -278,8 +269,56 @@ async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:
         await db.execute(
             delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_([cl.id for cl in enrollments]))
         )
-    await db.commit()
+    return changed
 
+
+async def fire_opt_out_events(
+    db: AsyncSession,
+    *,
+    lead_id: int,
+    lead_email: str,
+    campaign_id: int,
+    changed: list[tuple[int, int, str]],
+) -> None:
+    """One ``lead.unsubscribed`` for *campaign_id*, one ``lead.status_changed`` per stop."""
+    timestamp = time_provider.utcnow().isoformat() + "Z"
+    await fire_webhook_event(
+        db,
+        "lead.unsubscribed",
+        {
+            "lead_id": lead_id,
+            "lead_email": lead_email,
+            "campaign_id": campaign_id,
+            "timestamp": timestamp,
+        },
+    )
+    for changed_lead_id, changed_campaign_id, old_status in changed:
+        await fire_webhook_event(
+            db,
+            "lead.status_changed",
+            {
+                "lead_id": changed_lead_id,
+                "lead_email": lead_email,
+                "campaign_id": changed_campaign_id,
+                "old_enrollment_status": old_status,
+                "new_enrollment_status": "unsubscribed",
+                "timestamp": timestamp,
+            },
+        )
+
+
+async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:
+    """Opt the person out of every campaign; return (html_body, http_status)."""
+    result = await db.execute(select(LeadUnsubscribeToken).where(LeadUnsubscribeToken.token == token))
+    row = result.scalar_one_or_none()
+    if not row:
+        return INVALID_UNSUBSCRIBE_HTML, 404
+
+    lead_email = (
+        await db.execute(select(Lead.email).where(Lead.id == row.lead_id))
+    ).scalar_one_or_none() or ""
+    changed = await opt_out_person(db, row.lead_id)
+    await db.commit()
     if not changed:
         return ALREADY_UNSUBSCRIBED_HTML, 200
 
@@ -289,28 +328,11 @@ async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:
         row.campaign_id,
         [campaign_id for _, campaign_id, _ in changed],
     )
-    timestamp = time_provider.utcnow().isoformat() + "Z"
-    await fire_webhook_event(
+    await fire_opt_out_events(
         db,
-        "lead.unsubscribed",
-        {
-            "lead_id": row.lead_id,
-            "lead_email": lead_email,
-            "campaign_id": row.campaign_id,
-            "timestamp": timestamp,
-        },
+        lead_id=row.lead_id,
+        lead_email=lead_email,
+        campaign_id=row.campaign_id,
+        changed=changed,
     )
-    for lead_id, campaign_id, old_status in changed:
-        await fire_webhook_event(
-            db,
-            "lead.status_changed",
-            {
-                "lead_id": lead_id,
-                "lead_email": lead_email,
-                "campaign_id": campaign_id,
-                "old_enrollment_status": old_status,
-                "new_enrollment_status": "unsubscribed",
-                "timestamp": timestamp,
-            },
-        )
     return UNSUBSCRIBED_HTML, 200
