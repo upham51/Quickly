@@ -188,7 +188,7 @@ Yes — 90+ REST endpoints covering every feature in the UI, all secured via JWT
 Quickly has a built-in user system. On first run, visit the login page and register your admin account. Log in with username/password, or with Google/Microsoft OAuth. For automation, generate API keys from the Settings page.
 
 **What happens when someone unsubscribes?**
-Quickly automatically catches unsubscribe replies via AI classification and marks those leads so they never receive another email.
+The person is stopped in every campaign and never receives another email. That covers the Unsubscribe button, a mail app's one-click unsubscribe, and a reply that asks to stop. Plain English requests such as "stop" or "take me off your list" are caught without AI; AI classification also catches other wordings.
 
 ---
 
