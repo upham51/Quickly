@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models import GmailAccount, GmailMessage, GmailSyncState, Inbox, Office365Account, Office365Message, SmtpAccount, SmtpMessage
 from app.app_settings import get_office365_oauth_credentials
-from app.sender import SendResult, send_email
+from app.sender import SendFailure, SendResult, send_email
+from app.settings_manager import settings
 from app.time import utcnow
 from app.unibox import (
     BACKFILL_WINDOW_DAYS,
@@ -38,6 +39,7 @@ from app.unibox import (
     upsert_sent_o365_message,
     upsert_sent_smtp_message,
 )
+from app.unibox_reply import ReplyRefused, check_reply
 
 log = logging.getLogger("quickly.unibox.router")
 
@@ -59,6 +61,21 @@ class UniboxSendRequest(BaseModel):
     in_reply_to: str | None = None
     references: str | None = None
     is_html: bool = False
+
+
+class UniboxReplyRequest(BaseModel):
+    thread_id: str = Field(min_length=1, max_length=512)
+    message_id: str = Field(min_length=1, max_length=512)
+    to_email: str = Field(min_length=3, max_length=320)
+    body: str = Field(max_length=20000)
+    inbox_id: int | None = Field(default=None, gt=0)
+
+
+class SendRejected(HTTPException):
+    """The mail provider refused the message, so it definitely did not go out."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=502, detail="The mail provider refused the message; it was not sent")
 
 
 class UniboxSyncRequest(BaseModel):
@@ -327,6 +344,8 @@ async def send_unibox_email(data: UniboxSendRequest, db: AsyncSession = Depends(
         reply_graph_message_id=reply_graph_message_id if provider == "office365" else None,
         smtp_account=smtp_account,
     )
+    if isinstance(send_result, SendFailure):
+        raise SendRejected()
     if not send_result:
         raise HTTPException(status_code=502, detail="Send failed; message was not stored")
 
@@ -426,6 +445,74 @@ async def send_unibox_email(data: UniboxSendRequest, db: AsyncSession = Depends(
         "message_id": stored_message_id,
         "rfc_message_id": send_result.message_id,
         "timestamp": utcnow().isoformat() + "Z",
+    }
+
+
+@router.post("/reply")
+async def reply_to_lead(data: UniboxReplyRequest, db: AsyncSession = Depends(get_db)):
+    """Answer one received message in an existing lead thread, in plain text.
+
+    The caller cannot choose the inbox, subject or a new recipient. ``detail``
+    on an error always has ``sent``: ``false`` when nothing went out, ``null``
+    when the provider did not confirm either way.
+    """
+    # Imported here because app.jobs pulls in the send pipeline at import time.
+    from app.jobs import _acquire_send_advisory_lock, _inbox_send_lock
+
+    # Loads missing message bodies and may commit, so it runs before the lock.
+    thread = await get_unibox_thread(data.thread_id, inbox_id=data.inbox_id, db=db)
+    inbox_id = int(thread["inbox_id"])
+
+    # The send job's own per-inbox lock, held until the sent copy is stored, so a
+    # second identical request sees the first one in the thread and is refused.
+    async with _inbox_send_lock(inbox_id):
+        await _acquire_send_advisory_lock(db, inbox_id)
+        thread = await get_thread_messages(db, thread_id=thread["thread_id"], inbox_id=inbox_id)
+        if thread is None:
+            raise HTTPException(status_code=404, detail="Thread not found")
+        try:
+            target = await check_reply(
+                db, thread=thread, message_id=data.message_id, to_email=data.to_email, body=data.body
+            )
+        except ReplyRefused as exc:
+            raise HTTPException(
+                status_code=409, detail={"sent": False, "code": exc.code, "reason": exc.reason}
+            ) from exc
+        try:
+            result = await send_unibox_email(
+                UniboxSendRequest(
+                    inbox_id=inbox_id,
+                    to_email=target.to_email,
+                    subject=target.subject,
+                    body=data.body,
+                    thread_id=thread["thread_id"],
+                    is_html=False,
+                ),
+                db=db,
+            )
+        except HTTPException as exc:
+            if isinstance(exc, SendRejected) or exc.status_code < 500:
+                detail = {"sent": False, "code": "send_failed", "reason": str(exc.detail)}
+            else:
+                detail = {
+                    "sent": None,
+                    "code": "not_confirmed",
+                    "reason": "The mail provider did not confirm the send. It may have gone out: "
+                    "wait for the next sync and read the thread before trying again.",
+                }
+            raise HTTPException(status_code=exc.status_code, detail=detail) from exc
+
+    return {
+        "sent": True,
+        # Test mode stores the reply but delivers nothing.
+        "simulated": bool(settings.test_mode),
+        "from_email": thread["inbox_account"],
+        "to_email": target.to_email,
+        "subject": target.subject,
+        "inbox_id": inbox_id,
+        "thread_id": result["thread_id"],
+        "message_id": result["message_id"],
+        "timestamp": result["timestamp"],
     }
 
 

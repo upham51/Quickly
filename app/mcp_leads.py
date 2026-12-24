@@ -29,7 +29,9 @@ leads_mcp = FastMCP(
         "their stats, queue and enrolled leads; read analytics; read sending inboxes; read "
         "Unibox reply threads and the unread reply count; pause or resume a campaign. Set up "
         "campaigns: create one (always paused), read and replace its email steps, and change "
-        "its inboxes and sending schedule. These tools cannot send email, edit A/B variants, "
+        "its inboxes and sending schedule. One tool sends email: reply_to_lead answers one "
+        "received message in an existing lead thread, after a person has approved that exact "
+        "text. These tools cannot start a new conversation, send in bulk, edit A/B variants, "
         "delete campaigns or inboxes, or change inbox or app settings. Authenticate MCP HTTP "
         "requests with X-API-Key "
         "(Settings → API Keys) or Authorization: Bearer (JWT)."
@@ -194,7 +196,7 @@ async def add_campaign_leads(
 
 
 # --- Campaigns, inboxes and replies -------------------------------------------------
-# Read-only except set_campaign_paused. No tool here sends email, edits variants,
+# Read-only except set_campaign_paused and reply_to_lead. No tool here edits variants,
 # deletes anything, changes inbox settings or edits app settings.
 
 _CAMPAIGN_SUMMARY_FIELDS = ("id", "name", "paused")
@@ -392,10 +394,71 @@ async def get_reply_thread(ctx: Context, thread_id: str, inbox_id: int | None = 
     return _json_response(r)
 
 
+@leads_mcp.tool()
+async def reply_to_lead(
+    ctx: Context,
+    thread_id: str,
+    message_id: str,
+    to_email: str,
+    body: str,
+    inbox_id: int | None = None,
+) -> str:
+    """Send one plain text reply to a lead who wrote to us. This emails a real person right away and cannot be undone.
+
+    Call it only when the user has approved this exact text for this recipient. Take
+    ``thread_id`` and ``message_id`` from get_reply_thread: the message must be the newest one
+    received from a person in that thread. ``to_email`` is the address the user approved and
+    must be who wrote that message. The reply goes from the inbox that received it, in the same
+    thread, with the thread's subject; nothing is added to ``body``.
+
+    Returns ``sent``: true, false (nothing went out; see ``reason``) or null (not confirmed; read
+    the thread again before any retry). ``simulated`` true means the server is in test mode and
+    nothing was delivered. Refuses a lead who unsubscribed, bounced or asked to stop, a bounce or
+    automatic reply, a thread the lead has written in since, and a repeat of the same text.
+    Works while campaigns are paused and never starts one.
+    """
+    headers = _outbound_headers(ctx)
+    payload: dict[str, Any] = {
+        "thread_id": thread_id,
+        "message_id": message_id,
+        "to_email": to_email,
+        "body": body,
+    }
+    if inbox_id is not None:
+        payload["inbox_id"] = inbox_id
+    unconfirmed = {
+        "sent": None,
+        "code": "not_confirmed",
+        "reason": "Quickly did not confirm the send. Read the thread again before any retry.",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            r = await client.post(
+                f"{_api_base()}/api/unibox/reply",
+                headers={**headers, "Content-Type": "application/json"},
+                json=payload,
+            )
+        data = r.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return json.dumps({"sent": False, "code": "unreachable", "reason": "Quickly could not be reached."}, indent=2)
+    except (httpx.HTTPError, ValueError):
+        return json.dumps(unconfirmed, indent=2)
+    if r.is_success:
+        return json.dumps(data, indent=2, default=str)
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, dict) and "sent" in detail:
+        return json.dumps(detail, indent=2, default=str)
+    if r.status_code >= 500:
+        return json.dumps(unconfirmed, indent=2)
+    return json.dumps(
+        {"sent": False, "code": "request_error", "status_code": r.status_code, "reason": detail}, indent=2, default=str
+    )
+
+
 # --- Campaign setup -----------------------------------------------------------------
 # Create a campaign (always paused), read and replace its steps, change its inboxes and
-# schedule. None of these send email: sending only ever happens from the scheduler for an
-# unpaused campaign, and no tool here unpauses one (that stays with set_campaign_paused).
+# schedule. None of these send email: campaign sending only ever happens from the scheduler
+# for an unpaused campaign, and no tool here unpauses one (that stays with set_campaign_paused).
 
 
 def _step_summary(s: dict[str, Any]) -> dict[str, Any]:

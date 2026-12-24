@@ -1409,6 +1409,24 @@ Send an email via Gmail from the unibox.
 | `references` | string | No | References header for threading |
 | `is_html` | bool | No | Whether body is HTML |
 
+### `POST /api/unibox/reply`
+
+Answer one received message in an existing lead thread, in plain text. The inbox, thread and subject come from the stored thread. The MCP `reply_to_lead` tool uses this route.
+
+**Body:**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `thread_id` | string | Yes | Thread to reply in |
+| `message_id` | string | Yes | The received message being answered; must be the newest one from a person |
+| `to_email` | string | Yes | Must be the address that wrote that message |
+| `body` | string | Yes | Plain text, up to 20,000 characters, sent as given |
+| `inbox_id` | int | No | Needed only when the same `thread_id` exists in more than one inbox |
+
+**Response:** `{ "sent": true, "simulated": false, "from_email", "to_email", "subject", "inbox_id", "thread_id", "message_id", "timestamp" }`
+
+**Errors:** `409` when a check refuses the reply, `502` when the provider fails. Both carry `detail: { "sent": false | null, "code", "reason" }`; `null` means the send was not confirmed. The refusal codes are listed in [MCP.md](MCP.md#replying-to-a-lead).
+
 ### `GET /api/unibox/events`
 
 Server-Sent Events (SSE) stream for real-time unibox updates (new messages, sync status changes).

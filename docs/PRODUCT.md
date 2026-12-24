@@ -30,7 +30,8 @@ Nothing. The software is MIT licensed and free. This fork carries no prices or p
 6. Test mode never delivers. With test mode on, every send is simulated, and new send paths must respect it.
 7. We never log secrets or full addresses: keep using the redaction and masking helpers (`app/log_redaction.py`), and keep tokens and keys out of logs, responses and committed files.
 8. We always keep the MCP tools as thin callers of the app's own REST API, so the same validation applies to a person and to an AI assistant.
-9. We keep this fork close to upstream where we can: focused changes, tests with every fix, and no rewrite of the scheduling algorithm to make a test pass.
+9. An AI assistant can send only a one-to-one reply a person approved, in a thread the lead already wrote in (`reply_to_lead`, checks in `app/unibox_reply.py`). It never starts a conversation or sends in bulk, and opted-out and bounced leads are refused there too.
+10. We keep this fork close to upstream where we can: focused changes, tests with every fix, and no rewrite of the scheduling algorithm to make a test pass.
 
 ## Non-goals
 
@@ -48,6 +49,6 @@ Nothing. The software is MIT licensed and free. This fork carries no prices or p
 
 ## Current state (December 2026)
 
-1. The fork is in use. Merged in December 2026: MCP tools to create a paused campaign and write its steps, inboxes and schedule; 0-based step storage everywhere with a renumber route; one-click unsubscribe by `POST`; final opt-outs on status edits and bulk adds; timezone validation; pytest on every pull request; an automerge label workflow.
+1. The fork is in use. Merged in December 2026: MCP tools to create a paused campaign and write its steps, inboxes and schedule; 0-based step storage everywhere with a renumber route; one-click unsubscribe by `POST`; final opt-outs on status edits and bulk adds; timezone validation; pytest on every pull request; an automerge label workflow; an MCP tool that sends an approved reply in a lead's own thread.
 2. Five pre-existing tests are deselected in `tests.yml` until they are fixed (listed there with the reason).
 3. Merging does not deploy. The running install is rebuilt from source separately.
