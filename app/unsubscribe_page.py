@@ -10,8 +10,13 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import CampaignLead, LeadUnsubscribeToken
-from app.tracking_events import ALREADY_UNSUBSCRIBED_HTML, INVALID_UNSUBSCRIBE_HTML
+from app.campaign_lead_status import OPT_OUT_ENROLLMENT_STATUSES
+from app.models import LeadUnsubscribeToken
+from app.tracking_events import (
+    ALREADY_UNSUBSCRIBED_HTML,
+    INVALID_UNSUBSCRIBE_HTML,
+    enrollments_of_person,
+)
 
 # The form has no action, so it posts back to the same URL on any tracking host.
 CONFIRM_UNSUBSCRIBE_HTML = """<!DOCTYPE html>
@@ -36,7 +41,7 @@ CONFIRM_UNSUBSCRIBE_HTML = """<!DOCTYPE html>
 <body>
   <main class="card">
     <h1>Stop these emails?</h1>
-    <p>Press the button and we'll stop sending you this email series.</p>
+    <p>Press the button and we won't email you again.</p>
     <form method="post"><button type="submit">Unsubscribe</button></form>
   </main>
 </body>
@@ -52,12 +57,7 @@ async def unsubscribe_page(db: AsyncSession, token: str) -> tuple[str, int]:
     if not row:
         return INVALID_UNSUBSCRIBE_HTML, 404
 
-    status = await db.execute(
-        select(CampaignLead.enrollment_status).where(
-            CampaignLead.lead_id == row.lead_id,
-            CampaignLead.campaign_id == row.campaign_id,
-        )
-    )
-    if status.scalar_one_or_none() in (None, "unsubscribed"):
+    enrollments = (await db.execute(enrollments_of_person(row.lead_id))).scalars().all()
+    if all(cl.enrollment_status in OPT_OUT_ENROLLMENT_STATUSES for cl in enrollments):
         return ALREADY_UNSUBSCRIBED_HTML, 200
     return CONFIRM_UNSUBSCRIBE_HTML, 200
