@@ -5,13 +5,11 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 
-def test_mcp_setup_public():
-    """MCP setup is public (URLs + Cursor fragment only; secrets are placeholders)."""
+def test_mcp_setup_requires_sign_in():
+    """The setup page data sits behind the login like every other settings route."""
     with TestClient(app) as client:
         r = client.get("/api/settings/mcp-setup")
-    assert r.status_code == 200
-    data = r.json()
-    assert "mcp_http_url" in data and "cursor_mcp_fragment" in data
+    assert r.status_code == 401
 
 
 def test_mcp_setup_returns_fragment():
