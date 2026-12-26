@@ -50,5 +50,5 @@ Nothing. The software is MIT licensed and free. This fork carries no prices or p
 ## Current state (December 2026)
 
 1. The fork is in use. Merged in December 2026: MCP tools to create a paused campaign and write its steps, inboxes and schedule; 0-based step storage everywhere with a renumber route; one-click unsubscribe by `POST`; final opt-outs on status edits and bulk adds; timezone validation; pytest on every pull request; an automerge label workflow; an MCP tool that sends an approved reply in a lead's own thread.
-2. Five pre-existing tests are deselected in `tests.yml` until they are fixed (listed there with the reason).
+2. `tests.yml` still deselects five tests. Four of those are fixed, so their lines can go: the two in `test_schedule_api.py`, the one in `test_settings_api.py`, and `test_mcp_setup_public`, now `test_mcp_setup_requires_sign_in`. The last, `test_delete_inbox_in_use_raises_400`, still fails: `docs/API.md` and the Inboxes page expect deleting an inbox in use to be refused, but the route deletes it.
 3. Merging does not deploy. The running install is rebuilt from source separately.

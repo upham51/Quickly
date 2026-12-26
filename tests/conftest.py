@@ -20,6 +20,7 @@ os.environ.setdefault("QUICKLY_PREBUILT_IMAGE", "0")
 # helpers have been removed.
 
 import contextlib
+import socket
 import uuid
 
 import pytest
@@ -58,6 +59,39 @@ def _reset_jobs_auth_cooldown():
     _inbox_auth_cooldown_until.clear()
     yield
     _inbox_auth_cooldown_until.clear()
+
+
+@pytest.fixture(autouse=True)
+def _offline_dns_for_example_com(monkeypatch):
+    """Answer DNS lookups for example.com without the network.
+
+    Webhook URL checks resolve the host before any (mocked) HTTP call, so tests
+    using https://example.com would otherwise need a real DNS answer and fail
+    whenever the machine is offline. Every other lookup is left alone, and a
+    test can still patch getaddrinfo itself.
+    """
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if host in ("example.com", b"example.com"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port or 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
+
+
+@pytest.fixture
+def signed_in():
+    """Treat every request as signed in, for tests of routes behind the login."""
+    from app.auth import get_current_user
+    from app.main import app
+
+    async def _fake_user():
+        return object()
+
+    app.dependency_overrides[get_current_user] = _fake_user
+    yield
+    app.dependency_overrides.pop(get_current_user, None)
 
 
 @contextlib.asynccontextmanager
